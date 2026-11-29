@@ -13,3 +13,10 @@ workers_dev = true
 binding = "DB"
 database_name = "minecard-db"
 database_id = "8a2e5ebb-949a-408f-aa55-1762f9c70b99"
+
+# Disposable test database: no route selects it yet, but binding it here lets a
+# test run target it without touching `minecard-db`.
+[[d1_databases]]
+binding = "DB_TEST"
+database_name = "minecard-db-test"
+database_id = "7718f29b-8682-4224-aebe-370f2984ecf4"

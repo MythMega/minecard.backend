@@ -17,6 +17,7 @@
  *   --admin-key=<key>   Also checks the content of /admin/backup. ADMIN_KEY (never logged)
  *   --restore           Also runs POST /admin/restore. DESTRUCTIVE: it rewrites the whole database
  *                       from the dump it just downloaded, so only use it on a database you may wipe.
+ *   --test-db           Send `X-Minecard-Env: test` and use DB_TEST. LIVE_TEST_DB (0/1)
  *   --max-batch-ms=<n>  Fails when one 30-friend like batch takes longer. LIVE_MAX_BATCH_MS (3000)
  *
  * WHAT IT LEAVES BEHIND
@@ -48,6 +49,7 @@ function readOptions(argv) {
     prefix: read("prefix", "LIVE_PREFIX", "E2E"),
     adminKey: read("admin-key", "ADMIN_KEY", ""),
     restore: flags.has("restore"),
+    testDb: flags.has("test-db") || ["1", "true", "yes"].includes((process.env.LIVE_TEST_DB ?? "").toLowerCase()),
     maxBatchMs: Number(read("max-batch-ms", "LIVE_MAX_BATCH_MS", "3000")),
   };
 }
@@ -84,6 +86,7 @@ async function call(method, path, body, headers = {}) {
     init.body = JSON.stringify(body);
     init.headers["content-type"] = "application/json";
   }
+  if (OPTIONS.testDb) init.headers["x-minecard-env"] = "test";
   const response = await fetch(OPTIONS.url + path, { ...init, signal: AbortSignal.timeout(60000) });
   const text = await response.text();
   let parsed;
@@ -627,7 +630,10 @@ async function concurrency() {
 }
 
 const startedAt = Date.now();
-console.log(`Worker: ${OPTIONS.url} · run ${RUN} · préfixe "${OPTIONS.prefix}"`);
+console.log(
+  `Worker: ${OPTIONS.url} · run ${RUN} · préfixe "${OPTIONS.prefix}"` +
+    (OPTIONS.testDb ? " · base DB_TEST" : "")
+);
 
 try {
   const alice = await cards();
@@ -652,7 +658,8 @@ if (failed.length > 0) {
 const cleanupScript = OPTIONS.prefix.toUpperCase().includes("TESTUSERBDD")
   ? "clean_testuserbdd_accounts.sql"
   : "clean_test_accounts.sql";
+const databaseName = OPTIONS.testDb ? "minecard-db-test" : "minecard-db";
 console.log(
   "Nettoyage des comptes de test :\n" +
-    `  npx wrangler d1 execute minecard-db --file=./sql/schema/admin/${cleanupScript} --remote`
+    `  npx wrangler d1 execute ${databaseName} --file=./sql/schema/admin/${cleanupScript} --remote`
 );

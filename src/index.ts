@@ -13,6 +13,8 @@ import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService";
 
 export interface Env {
   DB: D1Database;
+  /** Disposable test database, selected with the `X-Minecard-Env: test` header. */
+  DB_TEST?: D1Database;
   /** Administration key of `/admin/*` (see `doc/admin-backup.md`). */
   adminkey?: string;
 }
@@ -20,8 +22,11 @@ export interface Env {
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-Minecard-Env",
 };
+
+/** Header the tests send to use the disposable `DB_TEST` database instead of production. */
+const TEST_DB_HEADER = "X-Minecard-Env";
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -201,6 +206,17 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
+    // The test database holds disposable data, so the switch needs no secret on this side: only
+    // the binding has to exist. Production requests never send this header.
+    const wantsTestDb = request.headers.get(TEST_DB_HEADER) === "test";
+    if (wantsTestDb && !env.DB_TEST) {
+      return jsonResponse(
+        { code: "no_test_db", error: "La base de données de test n'est pas configurée." },
+        503
+      );
+    }
+    const db = wantsTestDb ? env.DB_TEST! : env.DB;
+
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -209,7 +225,7 @@ export default {
       // ready Response, or null for any other path.
       const adminResponse = await handleAdminRequest(
         request,
-        { db: env.DB, adminKey: env.adminkey },
+        { db, adminKey: env.adminkey },
         path
       );
       if (adminResponse) {
@@ -219,21 +235,21 @@ export default {
       // Trades own their whole subtree (`/trades`, `/trades/respond`, ...): the
       // service answers null for any other path, so the card routes below are
       // untouched.
-      const tradeResult = await handleTradeRequest(request, env.DB, path);
+      const tradeResult = await handleTradeRequest(request, db, path);
       if (tradeResult) {
         return jsonResponse(tradeResult.body, tradeResult.status);
       }
 
       // Online backups own `/saves` (`/saves`, `/saves/last`, `/saves/last/file`): same
       // contract, the service answers null for any other path.
-      const saveResult = await handleSaveRequest(request, env.DB, path);
+      const saveResult = await handleSaveRequest(request, db, path);
       if (saveResult) {
         return jsonResponse(saveResult.body, saveResult.status);
       }
 
       // Likes own `/likes` (`/likes`, `/likes/friend`): the counts and the bonus are server-side,
       // the Sparks they pay stay in the player's save.
-      const likeResult = await handleLikesRequest(request, env.DB, path);
+      const likeResult = await handleLikesRequest(request, db, path);
       if (likeResult) {
         return jsonResponse(likeResult.body, likeResult.status);
       }
@@ -243,7 +259,7 @@ export default {
       // A pseudo is unique in the database, so a player can be asked for by name: this route
       // translates it into the UUID every other route is keyed by. It answers { found: false }
       // rather than a 404, a free pseudo being a normal answer to a lookup.
-      const lookupResult = await handleLookupRequest(request, env.DB, path);
+      const lookupResult = await handleLookupRequest(request, db, path);
       if (lookupResult) {
         return jsonResponse(lookupResult.body, lookupResult.status);
       }
@@ -252,9 +268,9 @@ export default {
         const rawUuids = url.searchParams.get("uuids") ?? "";
         const uuidList = rawUuids.split(",");
         const [cards, favorites, wishlists] = await Promise.all([
-          getCardsByUuids(env.DB, uuidList),
-          readFavoritesByUuids(env.DB, uuidList),
-          readWishlistsByUuids(env.DB, uuidList),
+          getCardsByUuids(db, uuidList),
+          readFavoritesByUuids(db, uuidList),
+          readWishlistsByUuids(db, uuidList),
         ]);
         return jsonResponse({ cards, favorites, wishlists });
       }
@@ -282,9 +298,9 @@ export default {
         }
 
         const [cards, favorites, wishlists] = await Promise.all([
-          getCardsByUuids(env.DB, uuids),
-          readFavoritesByUuids(env.DB, uuids),
-          readWishlistsByUuids(env.DB, uuids),
+          getCardsByUuids(db, uuids),
+          readFavoritesByUuids(db, uuids),
+          readWishlistsByUuids(db, uuids),
         ]);
         return jsonResponse({ cards, favorites, wishlists });
       }
@@ -302,7 +318,7 @@ export default {
           return jsonResponse({ error: validation.error }, 400);
         }
 
-        const result = await upsertCard(env.DB, validation.data);
+        const result = await upsertCard(db, validation.data);
 
         if (result.status === 403 || result.status === 409) {
           return jsonResponse({ error: result.error }, result.status);
