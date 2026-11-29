@@ -50,6 +50,12 @@ export const FRIENDSHIP_STARS_FOR_UNIQUE = 4;
 /** Deadline of a trade that is not accepted yet, in hours. */
 const TRADE_EXPIRY_HOURS = 24;
 
+/** Version of the `.save` container the game exports (`SaveFile.SAVE_VERSION`). */
+const SAVE_VERSION = 1;
+
+/** Shape of a v4 UUID, used to reject a malformed partner before reading the database. */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
 /** Statuses that still wait for an answer (they expire after 24 h). */
 const OPEN_REQUEST_STATUSES = ["pending", "proposed"] as const;
 
@@ -363,6 +369,8 @@ export async function handleTradeRequest(
   switch (path) {
     case "/trades":
       return createTrade(db, body, uuid);
+    case "/trades/missing":
+      return readPartnerCards(db, body, uuid);
     case "/trades/respond":
       return respondToTrade(db, body, uuid);
     case "/trades/accept":
@@ -375,6 +383,147 @@ export async function handleTradeRequest(
       return claimTrade(db, body, uuid);
     default:
       return { status: 404, body: { error: "Route introuvable." } };
+  }
+}
+
+/**
+ * Reads one `collection` row of a `.save` payload, keeping only its usable key.
+ *
+ * @param {unknown} row - Raw row of `stores.collection`.
+ * @returns {string} The collection key, or an empty string.
+ */
+function readSaveCardKey(row: unknown): string {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return "";
+  const record = row as Record<string, unknown>;
+  const key = typeof record.key === "string" ? record.key.trim() : "";
+  const quantity = Number(record.quantity);
+  return key !== "" && Number.isFinite(quantity) && quantity > 0 ? key : "";
+}
+
+/**
+ * Decompresses the text of a `.save` file and returns the collection keys it carries.
+ *
+ * The file is Base64 of a `deflate` stream (see the game's `SaveFile` and `Compression.js`).
+ * The worker only reads the `collection` store: everything else stays opaque. A malformed or
+ * truncated file throws, and the route answers `422` instead of pretending the player owns
+ * nothing.
+ *
+ * @param {string} text - `save_blob` of the newest online save.
+ * @returns {Promise<string[]>} The owned collection keys, without duplicates.
+ */
+async function readSaveCollectionKeys(text: string): Promise<string[]> {
+  const runtime = globalThis as unknown as {
+    DecompressionStream?: new (format: string) => unknown;
+    ReadableStream?: new (source: {
+      start(controller: { enqueue(chunk: Uint8Array): void; close(): void }): void;
+    }) => { pipeThrough(transform: unknown): unknown };
+  };
+  if (!runtime.DecompressionStream || !runtime.ReadableStream) {
+    throw new Error("DecompressionStream is unavailable in this runtime.");
+  }
+
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  const stream = new runtime.ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  }).pipeThrough(new runtime.DecompressionStream("deflate"));
+  const buffer = await new Response(stream as unknown as BodyInit).arrayBuffer();
+  const payload = JSON.parse(new TextDecoder().decode(buffer)) as {
+    version?: unknown;
+    stores?: { collection?: unknown };
+  };
+  const stores = payload?.stores;
+  if (payload?.version !== SAVE_VERSION || !stores || !Array.isArray(stores.collection)) {
+    throw new Error("The save payload does not carry a v1 collection.");
+  }
+
+  const keys = new Set<string>();
+  for (const row of stores.collection) {
+    const key = readSaveCardKey(row);
+    if (key !== "") keys.add(key);
+  }
+  return Array.from(keys);
+}
+
+/**
+ * `POST /trades/missing` - the cards another player owns, read from their newest online save.
+ *
+ * The trade dialog highlights the cards this player could give that the other one does not own.
+ * The collection lives in the other player's browser, so the only shared copy is the save they
+ * uploaded to `/saves`. This route therefore reads that blob, decompresses it and keeps the keys
+ * of `stores.collection`, never the rest of the save.
+ *
+ * RARITY: the save stores a card KEY, not its rarity, and the worker has no card catalogue. It
+ * cannot filter by the trade rarity, so it returns every owned key and says so with
+ * `rarity_known: false`: the client, which owns the catalogue, keeps the cards of the exchange.
+ * The received `rarity` is echoed back for that client-side filter and future catalogues.
+ *
+ * AUTHENTICATION: the caller must prove its own account (`uuid` + `auth_code`, checked by
+ * `handleTradeRequest`). The partner is designated by `partner_uuid`; only the collection keys of
+ * an ONLINE save are exposed, never its content, and only to an authenticated player.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {Record<string, unknown>} body - Request body.
+ * @param {string} _requesterUuid - Authenticated caller (already checked by the dispatcher).
+ * @returns {Promise<TradeRouteResult>} The result.
+ */
+async function readPartnerCards(
+  db: D1Database,
+  body: Record<string, unknown>,
+  _requesterUuid: string
+): Promise<TradeRouteResult> {
+  const partnerUuid = readString(body, "partner_uuid").toLowerCase();
+  if (!UUID_PATTERN.test(partnerUuid)) {
+    return { status: 400, body: { error: "Le champ 'partner_uuid' est invalide." } };
+  }
+
+  const rawRarity = body.rarity;
+  let rarity: number | null = null;
+  if (rawRarity !== undefined && rawRarity !== null) {
+    rarity = typeof rawRarity === "number" ? Math.trunc(rawRarity) : Number(rawRarity);
+    if (!Number.isInteger(rarity) || rarity < MIN_TRADE_RARITY || rarity > MAX_TRADE_RARITY) {
+      return { status: 400, body: { error: "La rareté doit être comprise entre 1 et 6." } };
+    }
+  }
+
+  const row = await db
+    .prepare("SELECT save_blob, created_at FROM saves WHERE uuid = ? ORDER BY id DESC LIMIT 1")
+    .bind(partnerUuid)
+    .first<{ save_blob: string; created_at: string }>();
+  if (!row) {
+    return {
+      status: 200,
+      body: { exists: false, saved_at: null, cards: [], rarity, rarity_known: false },
+    };
+  }
+
+  try {
+    const cards = await readSaveCollectionKeys(row.save_blob);
+    return {
+      status: 200,
+      body: {
+        exists: true,
+        saved_at: row.created_at,
+        cards,
+        rarity,
+        rarity_known: false,
+      },
+    };
+  } catch (error) {
+    console.warn("Trade: the partner's online save could not be read.", error);
+    return {
+      status: 422,
+      body: {
+        code: "invalidSave",
+        error: "La sauvegarde en ligne de ce joueur est illisible.",
+      },
+    };
   }
 }
 

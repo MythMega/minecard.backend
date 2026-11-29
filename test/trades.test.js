@@ -14,6 +14,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { deflateSync } from "node:zlib";
 
 import {
   getTradeCost,
@@ -213,5 +214,151 @@ test("the responder side of a rarity 6 trade is gated on its own stars", async (
   );
   assert.equal(accepted.status, 200);
   assert.equal(accepted.body.status, "proposed");
+});
+
+/**
+ * Builds the text of a v1 `.save` file around one collection, exactly like `SaveFile` does.
+ *
+ * @param {object[]} collection - Rows of the `collection` store.
+ * @returns {string} Base64 of the deflate stream.
+ */
+function saveBlob(collection) {
+  const payload = {
+    version: 1,
+    exportedAt: "2026-11-29T10:00:00.000Z",
+    stores: { collection, user_state: {}, redeemed_codes: [], gifts_received: [] },
+  };
+  return deflateSync(Buffer.from(JSON.stringify(payload))).toString("base64");
+}
+
+/**
+ * D1 stand-in for the missing-cards route: one auth row and, optionally, one online save.
+ *
+ * @param {{save?: string|null, authCode?: string}} [options] - Stored rows.
+ * @returns {object} The fake database.
+ */
+function missingDb({ save = null, authCode = AUTH_CODE } = {}) {
+  return {
+    prepare(sql) {
+      return {
+        bind() {
+          return {
+            async first() {
+              if (/SELECT auth_code FROM users/.test(sql)) return { auth_code: authCode };
+              if (/FROM saves WHERE uuid/.test(sql)) {
+                return save === null
+                  ? null
+                  : { save_blob: save, created_at: "2026-11-29 10:00:00" };
+              }
+              return null;
+            },
+            async all() {
+              return { results: [] };
+            },
+            async run() {
+              return { success: true, meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+}
+
+/**
+ * Calls the missing-cards route the way the game does.
+ *
+ * @param {object} db - Fake database.
+ * @param {object} body - Request body.
+ * @returns {Promise<{status: number, body: object}>} The route result.
+ */
+function askMissing(db, body) {
+  return handleTradeRequest(
+    new Request("https://worker.test/trades/missing", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+    db,
+    "/trades/missing"
+  );
+}
+
+test("the missing-cards route reads the collection keys of the partner's newest save", async () => {
+  const save = saveBlob([
+    { key: "SERIE-A1 _ W001_classic", quantity: 2 },
+    { key: "SERIE-A1 _ W002_fullart", quantity: 1 },
+    // A row that no longer owns anything, a duplicate and a malformed row own nothing.
+    { key: "SERIE-A1 _ W003_classic", quantity: 0 },
+    { key: "SERIE-A1 _ W001_classic", quantity: 5 },
+    { key: 42, quantity: 1 },
+    null,
+  ]);
+  const result = await askMissing(missingDb({ save }), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: RESPONDER,
+    rarity: 3,
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.exists, true);
+  assert.equal(result.body.saved_at, "2026-11-29 10:00:00");
+  assert.deepEqual(result.body.cards, [
+    "SERIE-A1 _ W001_classic",
+    "SERIE-A1 _ W002_fullart",
+  ]);
+  // The worker has no card catalogue: it returns every key and the client filters the rarity.
+  assert.equal(result.body.rarity, 3);
+  assert.equal(result.body.rarity_known, false);
+});
+
+test("the missing-cards route answers an empty list when the partner never uploaded a save", async () => {
+  const result = await askMissing(missingDb(), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: RESPONDER,
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.body, {
+    exists: false,
+    saved_at: null,
+    cards: [],
+    rarity: null,
+    rarity_known: false,
+  });
+});
+
+test("the missing-cards route refuses a malformed partner and an unreadable save", async () => {
+  const malformed = await askMissing(missingDb(), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: "not-a-uuid",
+  });
+  assert.equal(malformed.status, 400);
+
+  const invalidRarity = await askMissing(missingDb(), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: RESPONDER,
+    rarity: 7,
+  });
+  assert.equal(invalidRarity.status, 400);
+
+  const unreadable = await askMissing(missingDb({ save: "bm90IGEgZGVmbGF0ZSBzdHJlYW0=" }), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: RESPONDER,
+  });
+  assert.equal(unreadable.status, 422);
+  assert.equal(unreadable.body.code, "invalidSave");
+});
+
+test("the missing-cards route authenticates the caller before reading any save", async () => {
+  const result = await askMissing(missingDb({ authCode: "ZZZZZZZZZZZZZZZZ" }), {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    partner_uuid: RESPONDER,
+  });
+  assert.equal(result.status, 403);
 });
 

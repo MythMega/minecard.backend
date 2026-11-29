@@ -221,6 +221,36 @@ dupliquerait.
 Marque la récupération du joueur. Quand les **deux** ont récupéré, le trade
 passe en `completed`. Répondre `completed` deux fois est sans effet.
 
+### `POST /trades/missing` — les cartes que l'autre joueur possède
+
+```json
+{ "uuid": "…", "auth_code": "…", "partner_uuid": "…", "rarity": 3 }
+```
+
+Lit la **sauvegarde en ligne la plus récente** du partenaire (`saves.save_blob`),
+la décompresse (Base64 + `deflate`, le format de `SaveFile`) et renvoie les clés
+de `stores.collection` : c'est ce que le dialogue d'échange met en aura.
+
+```json
+{
+  "exists": true,
+  "saved_at": "2026-11-29 10:00:00",
+  "cards": ["SERIE-A1 _ W001_classic", "SERIE-A1 _ W002_fullart"],
+  "rarity": 3,
+  "rarity_known": false
+}
+```
+
+La sauvegarde ne porte qu'une **clé de collection**, pas la rareté de la carte,
+et le worker n'a pas de catalogue : il ne peut donc pas filtrer par `rarity`. Il
+renvoie toutes les clés avec `rarity_known: false`, et le client garde les
+cartes de la rareté de l'échange. Une sauvegarde absente répond
+`200 { exists: false, cards: [] }` (ce n'est pas une erreur), une sauvegarde
+illisible `422 { code: "invalidSave" }`, un partenaire mal formé `400` et une
+paire `uuid`/`auth_code` invalide `403`. Seules des **clés de collection** d'une
+sauvegarde envoyée en ligne sont exposées, jamais le reste du fichier, et
+uniquement à un joueur authentifié.
+
 ## Statistiques (locales)
 
 Le worker ne tient **aucune** statistique d'échanges : elles vivent dans la
@@ -270,4 +300,6 @@ manque, et `11` recopie chaque ligne avant de reposer les index.
   plus qu'une récupération. L'expirer après qu'un joueur a récupéré sa carte
   créerait une duplication.
 - **Aucune donnée de collection** n'est envoyée au worker en dehors du payload
-  de la carte échangée : le reste du jeu continue de fonctionner hors ligne.
+  de la carte échangée, sauf les clés lues à la demande dans une sauvegarde
+  **en ligne** (`POST /trades/missing`, pour l'aura des cartes manquantes) : le
+  reste du jeu continue de fonctionner hors ligne.

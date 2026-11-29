@@ -50,6 +50,7 @@ declare global {
   }
 
   declare function btoa(data: string): string;
+  declare function atob(data: string): string;
 
   interface URLSearchParams {
     get(name: string): string | null;

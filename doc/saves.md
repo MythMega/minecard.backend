@@ -78,6 +78,11 @@ avant toute écriture dans IndexedDB.
 Codes d'erreur : `400` (champ invalide), `403` (code refusé), `404` (route),
 `405` (méthode), `413` (au-delà de 1 Mo).
 
+La seule lecture qui interprète le contenu est `POST /trades/missing`
+(`doc/trades.md`) : elle décompresse la sauvegarde du partenaire pour n'en
+garder que les clés de `stores.collection`, et rien d'autre. Le fichier reste
+stocké tel quel ; la validation d'import reste entièrement côté jeu.
+
 Côté jeu, toute requête refusée par le worker est aussi consignée dans
 **Paramètres › Rapport d'erreurs** : le message du serveur, plus le détail de la
 requête (`POST /saves → 413 · …`). La chaîne de requête n'y figure jamais, car
