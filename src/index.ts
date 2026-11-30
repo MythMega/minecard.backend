@@ -1,3 +1,4 @@
+import { handleAccountRequest } from "./accountService";
 import { handleAdminRequest } from "./adminService";
 import { getCardsByUuids, UpsertCardInput, upsertCard } from "./cardService";
 import {
@@ -230,6 +231,13 @@ export default {
       );
       if (adminResponse) {
         return adminResponse;
+      }
+
+      // Account deletion owns `/account/delete`: it erases what belongs to the
+      // account and moves the shared history to the `deleted_user` tombstone.
+      const accountResult = await handleAccountRequest(request, db, path);
+      if (accountResult) {
+        return jsonResponse(accountResult.body, accountResult.status);
       }
 
       // Trades own their whole subtree (`/trades`, `/trades/respond`, ...): the

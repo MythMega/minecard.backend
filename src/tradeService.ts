@@ -33,6 +33,8 @@
  * Reference: `sql/schema/trade-table.sql` and `doc/trades.md`.
  */
 
+import { DELETED_USER_UUID } from "./accountService.ts";
+
 /** Rarities a trade can involve. Rarity 6 (Unique) opens at four friendship stars. */
 export const MIN_TRADE_RARITY = 1;
 export const MAX_TRADE_RARITY = 6;
@@ -595,6 +597,11 @@ async function createTrade(
   const responderUuid = readString(body, "responder_uuid");
   if (responderUuid === "" || responderUuid === uuid) {
     return { status: 400, body: { error: "Le destinataire de l'échange est invalide." } };
+  }
+  // The tombstone account has a `users` row so the history can reference it, but it is not a
+  // player: nobody can send it a trade.
+  if (responderUuid === DELETED_USER_UUID) {
+    return { status: 404, body: { error: "Ce joueur n'a pas publié sa carte de dresseur." } };
   }
 
   const target = await db

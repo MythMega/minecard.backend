@@ -1,5 +1,6 @@
 // The extension is explicit: Node runs this module in the tests (`npm test`), and it needs one
 // (see `allowImportingTsExtensions`). The worker bundles it exactly the same way.
+import { isDeletedUsername } from "./accountService.ts";
 import { writeFavorites } from "./favoriteService.ts";
 import { writeWishlist } from "./wishlistService.ts";
 
@@ -74,6 +75,9 @@ export type UpsertResult =
 
 /** Message of the 409 answered when another account already uses the pseudo. */
 export const USERNAME_TAKEN_ERROR = "Ce pseudo est déjà pris par un autre joueur.";
+
+/** Message of the 409 answered when the pseudo belongs to the tombstone account. */
+export const RESERVED_USERNAME_ERROR = "Ce pseudo est réservé.";
 
 /**
  * Compares two pseudos the way the database does: case-insensitively.
@@ -167,6 +171,13 @@ export async function upsertCard(
   db: D1Database,
   input: UpsertCardInput
 ): Promise<UpsertResult> {
+  // `deleted_user` is reserved for the tombstone account (see `accountService.ts`). The official
+  // client also refuses it through `settings/blockednames.json`; this is the second door, so a
+  // modified client cannot create a second account with that pseudo.
+  if (isDeletedUsername(input.username)) {
+    return { status: 409, error: RESERVED_USERNAME_ERROR };
+  }
+
   const existingUser = await db
     .prepare("SELECT uuid, auth_code FROM users WHERE uuid = ?")
     .bind(input.uuid)
