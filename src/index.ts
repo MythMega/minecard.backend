@@ -9,6 +9,7 @@ import {
 import { handleLikesRequest } from "./likeService";
 import { handleLookupRequest } from "./lookupService";
 import { handleSaveRequest } from "./saveService";
+import { handleTimeRequest } from "./timeService";
 import { handleTradeRequest } from "./tradeService";
 import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService";
 
@@ -220,6 +221,15 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    // The game's clock: `/time` answers the UTC time of the edge, in milliseconds. The page reads
+    // it during its boot, before the daily quota and the released extensions are decided, so the
+    // route is answered here, before any binding is used: a worker deployed without its database
+    // still gives the game a clock.
+    const timeResponse = handleTimeRequest(request, path);
+    if (timeResponse) {
+      return timeResponse;
+    }
 
     try {
       // Administration owns `/admin` (`/admin/backup`, `/admin/restore`): it answers a
