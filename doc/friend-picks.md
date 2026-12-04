@@ -30,7 +30,13 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
       "set_id": "A2",
       "opened_at": "2026-12-04T10:12:00.000Z",
       "godpack": false,
-      "cards": ["A2_12", "A2_3", "A2_44", "A2_7", "A2_90"]
+      "cards": [
+        { "key": "A2_12", "rarity": 3 },
+        { "key": "A2_3", "rarity": 1 },
+        { "key": "A2_44", "rarity": 5 },
+        { "key": "A2_7", "rarity": 1 },
+        { "key": "A2_90", "rarity": 2 }
+      ]
     }
   ]
 }
@@ -38,6 +44,10 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
 
 - `uuid` + `auth_code` : la paire des sauvegardes en ligne (`src/authService.ts`). Un compte sans
   ligne `users` la crée avec ce code, comme le premier envoi de sauvegarde.
+- `cards` : la clé de collection de chaque carte **avec la rareté que le pack a tirée**. C'est ce
+  nombre, et non celui du corps d'une pioche, qui paie `1 + rareté` aux deux côtés de l'amitié. Une
+  simple liste de clés est encore acceptée (les clients plus anciens) : elle est stockée sans rareté,
+  et une pioche faite depuis ce pack paie le plancher (`1 + 1`) au lieu de faire confiance au pioché.
 - Clé `(uuid, code)` : renvoyer dix fois le même pack ne crée qu'une ligne (`ON CONFLICT … DO
   UPDATE`).
 - Un compte ne garde que ses **dix ouvertures les plus récentes** ; le reste est supprimé à chaque
@@ -69,7 +79,9 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
 Le pack se joue sur l'appareil du **pioché**, mais il appartient à quelqu'un d'autre : le
 propriétaire doit apprendre qu'une carte est sortie de son pack, et les deux joueurs doivent finir
 avec la **même** XP d'amitié. Trois routes le font, et l'XP est **stockée avec la pioche** —
-`1 + rareté`, calculée par le worker — pour que les deux côtés appliquent le même nombre.
+`1 + rareté`, calculée par le worker — pour que les deux côtés appliquent le même nombre. La rareté
+est celle enregistrée avec le pack à son téléversement : le corps de `POST /picks/selected` ne nomme
+que la carte, et une rareté qu'il prétendrait est ignorée (un pack stocké sans rareté paie `2`).
 
 ### `POST /picks/selected`
 
