@@ -236,6 +236,33 @@ test("a pick must name a card that pack really held", async () => {
   assert.deepEqual(member.body, { stored: true, xp: 4 });
 });
 
+test("a card key with spaces is accepted when its pack really holds it", async () => {
+  // The keys the game builds look like this one: a strict token reader refused EVERY real pick.
+  const cards = JSON.stringify(["SERIE-A1 _ P003_classic", "SERIE-A1 _ D007_classic"]);
+  const db = fakeDb({
+    openings: {
+      [FRIEND]: [{ code: "pack-real", set_id: "A1", opened_at: hoursAgo(2), godpack: 0, cards }],
+    },
+  });
+
+  const result = await handlePickRequest(
+    request("/picks/selected", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      owner: FRIEND,
+      code: "pack-real",
+      card: { key: "SERIE-A1 _ P003_classic", name: "Pomme", rarity: 3 },
+    }),
+    db,
+    "/picks/selected"
+  );
+
+  assert.equal(result.status, 201);
+  assert.deepEqual(result.body, { stored: true, xp: 4 });
+  const insert = db.statements.find((statement) => /INSERT INTO booster_picks/.test(statement.sql));
+  assert.equal(insert.values[3], "SERIE-A1 _ P003_classic");
+});
+
 test("an opening dated in the future is refused instead of stored", async () => {
   const db = fakeDb();
   const future = new Date(Date.now() + 60 * 60_000).toISOString();

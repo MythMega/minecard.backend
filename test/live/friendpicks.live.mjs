@@ -134,7 +134,9 @@ function opening(code, ageHours, setId = "A1") {
     set_id: setId,
     opened_at: hoursAgo(ageHours),
     godpack: false,
-    cards: Array.from({ length: 5 }, (_, index) => `${setId}_${index + 1}`),
+    // The real shape of a collection key (`SERIE-A1 _ P003_classic`), spaces included: a check
+    // that only used `A1_1` would pass while every pick of a real pack was refused.
+    cards: Array.from({ length: 5 }, (_, index) => `SERIE-${setId} _ C${index + 1}_classic`),
   };
 }
 

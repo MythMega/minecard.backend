@@ -537,6 +537,22 @@ export function pickXp(rarity: number): number {
 }
 
 /**
+ * Reads a collection key.
+ *
+ * `readToken()` cannot be used here: the keys the game builds carry SPACES
+ * (`SERIE-A1 _ P003_classic`), and refusing them would reject every real pick.
+ * The value is only ever compared and stored as a bound parameter, never in SQL.
+ *
+ * @param {unknown} value - Raw `key` field.
+ * @returns {string} The key, or an empty string when it cannot be used.
+ */
+function readCardKey(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  return text.length <= CARD_KEY_MAX ? text : "";
+}
+
+/**
  * Reads the card of a pick.
  *
  * The worker never resolves the card: the key is the collection key the game
@@ -549,7 +565,7 @@ export function pickXp(rarity: number): number {
 function normalizeTakenCard(value: unknown): { key: string; name: string; rarity: number } | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const entry = value as Record<string, unknown>;
-  const key = readToken(entry.key, CARD_KEY_MAX);
+  const key = readCardKey(entry.key);
   const rarity = Math.trunc(Number(entry.rarity));
   if (key === "" || !Number.isInteger(rarity) || rarity < 1 || rarity > 6) return null;
   const name = typeof entry.name === "string" ? entry.name.trim().slice(0, CARD_NAME_MAX) : "";
