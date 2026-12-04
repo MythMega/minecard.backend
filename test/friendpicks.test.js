@@ -199,6 +199,46 @@ test("the upload refuses a malformed body and a wrong secret code", async () => 
   assert.equal(wrongCode.status, 403);
 });
 
+test("an opening dated in the future is refused instead of stored", async () => {
+  const db = fakeDb();
+  const future = new Date(Date.now() + 60 * 60_000).toISOString();
+
+  const result = await handlePickRequest(
+    request("/picks/openings", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      openings: [
+        { code: "code-future", set_id: "A1", opened_at: future, godpack: false, cards: ["A1_1"] },
+      ],
+    }),
+    db,
+    "/picks/openings"
+  );
+
+  // Nothing usable is left, and the route refuses an empty upload instead of answering 201.
+  assert.equal(result.status, 400);
+  assert.equal(openingWrites(db.statements).length, 0);
+});
+
+test("an opening from a clock a few minutes fast is still stored", async () => {
+  const soon = new Date(Date.now() + 60_000).toISOString();
+
+  const result = await handlePickRequest(
+    request("/picks/openings", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      openings: [
+        { code: "code-skewed", set_id: "A1", opened_at: soon, godpack: false, cards: ["A1_1"] },
+      ],
+    }),
+    fakeDb(),
+    "/picks/openings"
+  );
+
+  assert.equal(result.status, 201);
+  assert.equal(result.body.stored, 1);
+});
+
 test("a friend pick reads the ten newest openings younger than 72 hours", async () => {
   const db = fakeDb({ openings: { [FRIEND]: [row("fresh", 2), row("old", 100)] } });
 

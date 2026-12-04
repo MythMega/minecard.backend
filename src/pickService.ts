@@ -64,6 +64,14 @@ const OPENINGS_SENT_MAX = 10;
 /** Maximum number of card keys of one pack (a god pack is five, a guard rail is welcome). */
 const CARD_KEYS_MAX = 12;
 
+/**
+ * Clock skew tolerated on an `opened_at`, in milliseconds.
+ *
+ * A pack cannot be opened in the future, but a client whose clock runs a little fast must not lose
+ * its whole history: a few minutes ahead is accepted, anything further is refused.
+ */
+export const OPENED_AT_MAX_SKEW_MS = 5 * 60_000;
+
 /** One stored pick, as its owner reads it back. */
 interface TakenRow {
   picker_uuid: string;
@@ -157,16 +165,22 @@ function readTimestamp(value: unknown): number {
 /**
  * Normalizes one opening sent by the client.
  *
+ * An opening dated in the future would stay "younger than 72 hours" forever, so the same pack would
+ * be offered to friends for as long as its author kept uploading it: the timestamp is bounded here,
+ * on the future side only (the past is bounded by the read, which asks for the last 72 hours).
+ *
  * @param {unknown} value - Entry of the `openings` list.
+ * @param {number} [now=Date.now()] - Reference instant, in milliseconds.
  * @returns {SentOpening|null} The opening, or null when it cannot be stored.
  */
-function normalizeOpening(value: unknown): SentOpening | null {
+function normalizeOpening(value: unknown, now: number = Date.now()): SentOpening | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const entry = value as Record<string, unknown>;
   const code = readToken(entry.code, 64);
   const setId = readToken(entry.set_id, 40);
   const openedAt = readTimestamp(entry.opened_at);
   if (code === "" || setId === "" || !Number.isFinite(openedAt)) return null;
+  if (openedAt > now + OPENED_AT_MAX_SKEW_MS) return null;
 
   const cards = Array.isArray(entry.cards)
     ? entry.cards
@@ -195,9 +209,11 @@ function normalizeOpening(value: unknown): SentOpening | null {
  */
 function normalizeOpenings(value: unknown): SentOpening[] | null {
   if (!Array.isArray(value)) return null;
+  // One clock for the whole upload: two openings of the same pack cannot disagree on "now".
+  const now = Date.now();
   return value
     .slice(0, OPENINGS_SENT_MAX)
-    .map(normalizeOpening)
+    .map((entry) => normalizeOpening(entry, now))
     .filter((opening): opening is SentOpening => opening !== null);
 }
 
