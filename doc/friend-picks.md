@@ -78,6 +78,9 @@ avec la **même** XP d'amitié. Trois routes le font, et l'XP est **stockée ave
   s'invente pas, sinon n'importe quel client offrirait de l'XP illimitée. `owner` égal au pioché est
   refusé (`400`), la rareté doit être de 1 à 6.
 - Idempotent : la clé `(picker_uuid, code)` fait qu'un renvoi répond `{ "stored": false }`.
+- Bornes : une ouverture datée dans le **futur** est refusée (`OPENED_AT_MAX_SKEW_MS` = 5 minutes de
+  tolérance pour une horloge un peu en avance) — sinon elle resterait « de moins de 72 h » pour
+  toujours et le même pack serait proposé indéfiniment. Un pack de plus de 12 clés est refusé.
 - Réponse : `{ "stored": boolean, "xp": number }` (`xp` = `1 + rareté`).
 
 ### `GET /picks/selected?uuid=<propriétaire>&auth_code=<code>`

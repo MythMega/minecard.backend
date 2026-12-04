@@ -426,6 +426,19 @@ async function run() {
     stolen.status
   );
 
+  const strangeCard = await call("POST", "/picks/selected", {
+    uuid: carol.uuid,
+    auth_code: carol.code,
+    owner: alice.uuid,
+    code: firstPick.code,
+    card: { key: "A2_99", name: "Carte sortie de nulle part", rarity: 6 },
+  });
+  check(
+    "une carte qui n'est pas dans ce pack est refusée (409)",
+    strangeCard.status === 409,
+    strangeCard.status
+  );
+
   const ownerRead = await call(
     "GET",
     `/picks/selected?uuid=${alice.uuid}&auth_code=${alice.code}`

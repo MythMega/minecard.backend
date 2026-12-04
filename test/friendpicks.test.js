@@ -78,6 +78,11 @@ function fakeDb({ authCode = AUTH_CODE, openings = {}, cards = [] } = {}) {
       const statement = {
         async first() {
           if (/FROM users/.test(sql)) return authCode === null ? null : { auth_code: authCode };
+          if (/FROM booster_openings/.test(sql)) {
+            const [uuid, code] = record.values;
+            const found = (openings[uuid] ?? []).find((entry) => entry.code === code);
+            return found ? { cards: found.cards } : null;
+          }
           return null;
         },
         async all() {
@@ -197,6 +202,38 @@ test("the upload refuses a malformed body and a wrong secret code", async () => 
     "/picks/openings"
   );
   assert.equal(wrongCode.status, 403);
+});
+
+test("a pick must name a card that pack really held", async () => {
+  const takenBody = (key, rarity) => ({
+    uuid: UUID,
+    auth_code: AUTH_CODE,
+    owner: FRIEND,
+    code: "pack-a",
+    card: { key, name: "Carte", rarity },
+  });
+
+  // The pack holds A1_1 to A1_5: a rare key from somewhere else would pay a better XP for a pack
+  // that never contained it, on BOTH sides of the friendship.
+  const strangerDb = fakeDb({ openings: { [FRIEND]: [row("pack-a", 2)] } });
+  const stranger = await handlePickRequest(
+    request("/picks/selected", takenBody("A2_9", 6)),
+    strangerDb,
+    "/picks/selected"
+  );
+  assert.equal(stranger.status, 409);
+  assert.equal(
+    strangerDb.statements.filter((statement) => /INSERT INTO booster_picks/.test(statement.sql)).length,
+    0
+  );
+
+  const member = await handlePickRequest(
+    request("/picks/selected", takenBody("A1_3", 3)),
+    fakeDb({ openings: { [FRIEND]: [row("pack-a", 2)] } }),
+    "/picks/selected"
+  );
+  assert.equal(member.status, 201);
+  assert.deepEqual(member.body, { stored: true, xp: 4 });
 });
 
 test("an opening dated in the future is refused instead of stored", async () => {

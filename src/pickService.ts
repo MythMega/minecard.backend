@@ -524,14 +524,6 @@ async function friendPicks(
 }
 
 /**
- * Answers the friend-pick routes.
- *
- * @param {Request} request - Incoming request.
- * @param {D1Database} db - D1 binding.
- * @param {string} path - Normalized pathname (no trailing slash).
- * @returns {Promise<PickRouteResult|null>} The result, or null when the path is not a pick route.
- */
-/**
  * XP one pick pays to the friendship of its two players: `1 + rarity`.
  *
  * Computed HERE and stored with the pick, so the owner's side applies exactly
@@ -599,11 +591,18 @@ async function recordTaken(
   // The pack has to be one of the owner's uploads: a pick is not a gift the
   // picker can invent.
   const opening = await db
-    .prepare("SELECT 1 AS found FROM booster_openings WHERE uuid = ? AND code = ?")
+    .prepare("SELECT cards FROM booster_openings WHERE uuid = ? AND code = ?")
     .bind(owner, code)
-    .first<{ found: number }>();
+    .first<{ cards: string }>();
   if (!opening) {
     return { status: 409, body: { error: "Ce pack n'appartient pas à ce joueur." } };
+  }
+
+  // The card has to be one of the cards THAT pack held. The rarity is not stored
+  // beside the keys, so this is what stops a picker from claiming the rarest card
+  // of a pack of commons: the XP of both sides of the friendship is `1 + rarity`.
+  if (!parseCards(opening.cards).includes(card.key)) {
+    return { status: 409, body: { error: "Cette carte ne vient pas de ce pack." } };
   }
 
   const xp = pickXp(card.rarity);
