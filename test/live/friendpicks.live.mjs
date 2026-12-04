@@ -362,6 +362,123 @@ async function run() {
     many.body?.picks?.length
   );
 
+  // --- POST /picks/selected : la carte prise chez Alice, et ce qu'Alice en reçoit ------------
+  const beforePick = await call(
+    "GET",
+    `/picks/selected?uuid=${alice.uuid}&auth_code=${alice.code}`
+  );
+  check(
+    "le propriétaire ne voit rien avant que l'on pioche chez lui",
+    beforePick.status === 200 && beforePick.body.picks.length === 0,
+    `${beforePick.status} ${JSON.stringify(beforePick.body)}`
+  );
+
+  const takenCard = { key: firstPick.cards[0], name: "Carte prise", rarity: 3 };
+  const reported = await call("POST", "/picks/selected", {
+    uuid: carol.uuid,
+    auth_code: carol.code,
+    owner: alice.uuid,
+    code: firstPick.code,
+    card: takenCard,
+  });
+  check(
+    "Carol rapporte la carte prise (201, 4 XP)",
+    reported.status === 201 && reported.body.stored === true && reported.body.xp === 4,
+    `${reported.status} ${JSON.stringify(reported.body)}`
+  );
+
+  const reportedAgain = await call("POST", "/picks/selected", {
+    uuid: carol.uuid,
+    auth_code: carol.code,
+    owner: alice.uuid,
+    code: firstPick.code,
+    card: takenCard,
+  });
+  check(
+    "la même pioche n'est comptée qu'une fois (stored: false)",
+    reportedAgain.status === 201 && reportedAgain.body.stored === false,
+    JSON.stringify(reportedAgain.body)
+  );
+
+  const invented = await call("POST", "/picks/selected", {
+    uuid: carol.uuid,
+    auth_code: carol.code,
+    owner: alice.uuid,
+    code: "pack-qui-nexiste-pas",
+    card: { key: "A1_1", name: "Inventée", rarity: 6 },
+  });
+  check(
+    "une pioche sur un pack inexistant est refusée (409)",
+    invented.status === 409,
+    invented.status
+  );
+
+  const stolen = await call("POST", "/picks/selected", {
+    uuid: carol.uuid,
+    auth_code: carol.code,
+    owner: carol.uuid,
+    code: firstPick.code,
+    card: takenCard,
+  });
+  check(
+    "on ne pioche pas dans ses propres packs (400)",
+    stolen.status === 400,
+    stolen.status
+  );
+
+  const ownerRead = await call(
+    "GET",
+    `/picks/selected?uuid=${alice.uuid}&auth_code=${alice.code}`
+  );
+  const told = ownerRead.body?.picks ?? [];
+  check(
+    "le propriétaire reçoit la carte prise et qui l'a prise",
+    ownerRead.status === 200
+      && told.length === 1
+      && told[0].picker.username === carol.username
+      && told[0].card_rarity === 3
+      && told[0].xp === 4
+      && told[0].card_key === takenCard.key,
+    JSON.stringify(told)
+  );
+
+  const outsider = await call(
+    "GET",
+    `/picks/selected?uuid=${bob.uuid}&auth_code=${bob.code}`
+  );
+  check(
+    "un autre joueur ne voit pas les pioches d'Alice",
+    outsider.status === 200 && outsider.body.picks.length === 0,
+    JSON.stringify(outsider.body)
+  );
+
+  const wrongCode = await call(
+    "GET",
+    `/picks/selected?uuid=${alice.uuid}&auth_code=ZZZZZZZZZZZZZZZZ`
+  );
+  check("un mauvais code ne lit pas les pioches (403)", wrongCode.status === 403, wrongCode.status);
+
+  const acked = await call("POST", "/picks/selected/read", {
+    uuid: alice.uuid,
+    auth_code: alice.code,
+    ids: told.map((pick) => pick.id),
+  });
+  check(
+    "la pioche marquée comme vue est retirée de la lecture",
+    acked.status === 200 && acked.body.read === 1,
+    `${acked.status} ${JSON.stringify(acked.body)}`
+  );
+
+  const afterAck = await call(
+    "GET",
+    `/picks/selected?uuid=${alice.uuid}&auth_code=${alice.code}`
+  );
+  check(
+    "après l'accusé, plus rien à lire",
+    afterAck.status === 200 && afterAck.body.picks.length === 0,
+    JSON.stringify(afterAck.body)
+  );
+
   // --- Refus ---------------------------------------------------------------------------------
   answer = await call("POST", "/picks/friends", { uuid: carol.uuid, auth_code: carol.code, friends: "alice" });
   check("une liste d'amis invalide est refusée (400)", answer.status === 400, answer.status);

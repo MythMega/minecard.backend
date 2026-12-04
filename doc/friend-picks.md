@@ -64,11 +64,48 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
 - Réponse : `{ "picks": [{ "uuid", "username", "avatar", "code", "set_id", "opened_at", "godpack",
   "cards" }], "max_age_hours": 72 }`.
 
+## Ce que l'on a pioché (et l'XP des deux côtés)
+
+Le pack se joue sur l'appareil du **pioché**, mais il appartient à quelqu'un d'autre : le
+propriétaire doit apprendre qu'une carte est sortie de son pack, et les deux joueurs doivent finir
+avec la **même** XP d'amitié. Trois routes le font, et l'XP est **stockée avec la pioche** —
+`1 + rareté`, calculée par le worker — pour que les deux côtés appliquent le même nombre.
+
+### `POST /picks/selected`
+
+- Corps : `{ "uuid", "auth_code", "owner", "code", "card": { "key", "name", "rarity" } }`.
+- Le worker refuse (`409`) un `code` qui n'est pas une ouverture du propriétaire : une pioche ne
+  s'invente pas, sinon n'importe quel client offrirait de l'XP illimitée. `owner` égal au pioché est
+  refusé (`400`), la rareté doit être de 1 à 6.
+- Idempotent : la clé `(picker_uuid, code)` fait qu'un renvoi répond `{ "stored": false }`.
+- Réponse : `{ "stored": boolean, "xp": number }` (`xp` = `1 + rareté`).
+
+### `GET /picks/selected?uuid=<propriétaire>&auth_code=<code>`
+
+- Les pioches **non encore annoncées** faites dans les packs de ce joueur (20 au plus, de la plus
+  ancienne à la plus récente), avec l'identité du pioché :
+  `{ "picks": [{ "id", "code", "card_key", "card_name", "card_rarity", "xp", "picked_at",
+  "picker": { "uuid", "username", "avatar" } }] }`.
+- `id` vaut `<pioché>|<code>` : c'est ce que l'accusé de lecture renvoie.
+
+### `POST /picks/selected/read`
+
+- Corps : `{ "uuid", "auth_code", "ids": ["<pioché>|<code>", …] }` : marque les pioches annoncées.
+  Un accusé précis (et non « tout ») évite d'avaler une pioche arrivée entre la lecture et l'accusé.
+- Réponse : `{ "read": number }`.
+
+Côté jeu, `MinePickManager.pick()` crédite l'amitié du pioché (`1 + rareté`) puis **rapporte** la
+pioche ; `FriendPickManager.refreshTaken()` lit celles faites chez soi, crédite l'amitié du pioché
+avec l'`xp` **stocké** (jamais recalculé), publie `FRIEND_PICK_TAKEN` — le jeu annonce « X a pioché
+<carte> depuis ton booster » — puis accuse réception. Un rapport qui n'a pas pu partir attend dans
+`user_state["friendPicks"].outbox` et repart au démarrage suivant.
+
 ## Base de données
 
 `sql/schema/12-friend-picks.sql` crée `booster_openings` (une ligne par pack envoyé) et son index
-`(uuid, opened_at DESC)`. Aucune autre table : le pseudo et l'avatar viennent de `cards`, que l'ami
-a déjà publiée.
+`(uuid, opened_at DESC)`. `sql/schema/13-friend-picks-taken.sql` crée `booster_picks` (une ligne par
+carte prise, clé `(picker_uuid, code)`, index `(owner_uuid, read_at)`). Le pseudo et l'avatar
+viennent de `cards`, que le joueur a déjà publiée.
 
 ## Côté jeu
 
@@ -85,4 +122,12 @@ a déjà publiée.
 `MinePickManager` place ces packs **en tête du plateau** (les lignes 1 à 5), remplace les packs
 simulés correspondants, et complète avec les packs auto-générés s'il y en a moins de cinq.
 `MinePick` pioche une carte normalement, puis crédite l'amitié du joueur concerné de
-`1 + rareté de la carte piochée` XP.
+`1 + rareté de la carte piochée` XP, et rapporte la pioche au worker (`POST /picks/selected`) pour
+que le propriétaire du pack crédite **la même** XP de son côté et reçoive la notification.
+
+## Migrations
+
+```
+npx wrangler d1 execute minecard-db --file=./sql/schema/12-friend-picks.sql --remote
+npx wrangler d1 execute minecard-db --file=./sql/schema/13-friend-picks-taken.sql --remote
+```

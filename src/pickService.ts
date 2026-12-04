@@ -30,7 +30,12 @@
  * Reference: `sql/schema/12-friend-picks.sql` and `doc/friend-picks.md`.
  */
 
-import { authenticateForRead, authenticateForWrite, isWellFormedAuth } from "./authService.ts";
+import {
+  UUID_PATTERN,
+  authenticateForRead,
+  authenticateForWrite,
+  isWellFormedAuth,
+} from "./authService.ts";
 
 /** Openings kept per account: the friend pick only ever reads the newest ones. */
 export const OPENINGS_KEPT_PER_ACCOUNT = 10;
@@ -44,11 +49,31 @@ export const FRIEND_PICK_MAX_AGE_HOURS = 72;
 /** Maximum number of already-received identifiers a client may send. */
 export const FRIEND_PICKS_MAX_SEEN = 500;
 
+/** Maximum number of cards one read of a pack owner may return (and one ack may mark). */
+export const TAKEN_PICKS_MAX = 20;
+
+/** Longest card key accepted from a picker (a collection key, `<cardId>_<style>`). */
+const CARD_KEY_MAX = 160;
+
+/** Longest card name accepted from a picker (only a fallback for the owner's display). */
+const CARD_NAME_MAX = 120;
+
 /** Maximum number of openings one upload may carry (the client keeps ten). */
 const OPENINGS_SENT_MAX = 10;
 
 /** Maximum number of card keys of one pack (a god pack is five, a guard rail is welcome). */
 const CARD_KEYS_MAX = 12;
+
+/** One stored pick, as its owner reads it back. */
+interface TakenRow {
+  picker_uuid: string;
+  code: string;
+  card_key: string;
+  card_name: string;
+  card_rarity: number;
+  xp: number;
+  picked_at: string;
+}
 
 /** One stored opening row. */
 interface OpeningRow {
@@ -74,6 +99,14 @@ interface SentOpening {
   godpack: boolean;
   cards: string[];
 }
+
+/** Paths that write something: the only ones a POST may target. */
+const PICK_WRITE_PATHS = new Set([
+  "/picks/openings",
+  "/picks/friends",
+  "/picks/selected",
+  "/picks/selected/read",
+]);
 
 /** Result of one pick route, wrapped into a JSON response by `index.ts`. */
 export interface PickRouteResult {
@@ -482,6 +515,213 @@ async function friendPicks(
  * @param {string} path - Normalized pathname (no trailing slash).
  * @returns {Promise<PickRouteResult|null>} The result, or null when the path is not a pick route.
  */
+/**
+ * XP one pick pays to the friendship of its two players: `1 + rarity`.
+ *
+ * Computed HERE and stored with the pick, so the owner's side applies exactly
+ * what the picker's side applied (the same number, never a second formula).
+ *
+ * @param {number} rarity - Rarity of the picked card (1 to 6).
+ * @returns {number} The XP, 2 to 7.
+ */
+export function pickXp(rarity: number): number {
+  return 1 + rarity;
+}
+
+/**
+ * Reads the card of a pick.
+ *
+ * The worker never resolves the card: the key is the collection key the game
+ * wrote, and the name is only a fallback for an owner whose catalogue does not
+ * hold it yet.
+ *
+ * @param {unknown} value - Raw `card` field.
+ * @returns {{key: string, name: string, rarity: number}|null} The card, or null.
+ */
+function normalizeTakenCard(value: unknown): { key: string; name: string; rarity: number } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entry = value as Record<string, unknown>;
+  const key = readToken(entry.key, CARD_KEY_MAX);
+  const rarity = Math.trunc(Number(entry.rarity));
+  if (key === "" || !Number.isInteger(rarity) || rarity < 1 || rarity > 6) return null;
+  const name = typeof entry.name === "string" ? entry.name.trim().slice(0, CARD_NAME_MAX) : "";
+  return { key, name, rarity };
+}
+
+/**
+ * `POST /picks/selected` - stores the card one player took from a friend's pack.
+ *
+ * The pick is what tells the OWNER what left their pack, and what pays their
+ * side of the friendship. It is refused when its code is not one of the
+ * owner's own openings: a pick has to match a pack that really exists.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {Record<string, unknown>} body - Request body.
+ * @returns {Promise<PickRouteResult>} The result.
+ */
+async function recordTaken(
+  db: D1Database,
+  body: Record<string, unknown>
+): Promise<PickRouteResult> {
+  const uuid = readString(body, "uuid").toLowerCase();
+  const authCode = readString(body, "auth_code").toUpperCase();
+  if (!isWellFormedAuth(uuid, authCode)) {
+    return { status: 400, body: { error: "Le champ 'uuid' ou 'auth_code' est invalide." } };
+  }
+
+  const owner = readString(body, "owner").toLowerCase();
+  const code = readToken(body.code, 64);
+  const card = normalizeTakenCard(body.card);
+  if (!UUID_PATTERN.test(owner) || code === "" || card === null || owner === uuid) {
+    return { status: 400, body: { error: "Le champ 'owner', 'code' ou 'card' est invalide." } };
+  }
+
+  if (!(await authenticateForWrite(db, uuid, authCode))) {
+    return { status: 403, body: { error: "Code d'authentification invalide pour cet UUID." } };
+  }
+
+  // The pack has to be one of the owner's uploads: a pick is not a gift the
+  // picker can invent.
+  const opening = await db
+    .prepare("SELECT 1 AS found FROM booster_openings WHERE uuid = ? AND code = ?")
+    .bind(owner, code)
+    .first<{ found: number }>();
+  if (!opening) {
+    return { status: 409, body: { error: "Ce pack n'appartient pas à ce joueur." } };
+  }
+
+  const xp = pickXp(card.rarity);
+  const result = await db
+    .prepare(
+      `INSERT INTO booster_picks
+         (picker_uuid, code, owner_uuid, card_key, card_name, card_rarity, xp, picked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(picker_uuid, code) DO NOTHING`
+    )
+    .bind(uuid, code, owner, card.key, card.name, card.rarity, xp, new Date().toISOString())
+    .run();
+
+  const stored = (result?.meta?.changes ?? 0) > 0;
+  return { status: 201, body: { stored, xp } };
+}
+
+/**
+ * `GET /picks/selected` - the picks made from the packs of one player.
+ *
+ * Only the UNREAD ones: the client marks what it has shown, so a player who
+ * opens the game twice is told each pick once.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {URLSearchParams} query - Query string of the request.
+ * @returns {Promise<PickRouteResult>} The result.
+ */
+async function readTaken(db: D1Database, query: URLSearchParams): Promise<PickRouteResult> {
+  const uuid = (query.get("uuid") ?? "").trim().toLowerCase();
+  const authCode = (query.get("auth_code") ?? "").trim().toUpperCase();
+  if (!isWellFormedAuth(uuid, authCode)) {
+    return { status: 400, body: { error: "Le champ 'uuid' ou 'auth_code' est invalide." } };
+  }
+  if (!(await authenticateForRead(db, uuid, authCode))) {
+    return { status: 403, body: { error: "Code d'authentification invalide pour cet UUID." } };
+  }
+
+  const result = await db
+    .prepare(
+      `SELECT picker_uuid, code, card_key, card_name, card_rarity, xp, picked_at
+       FROM booster_picks
+       WHERE owner_uuid = ? AND read_at IS NULL
+       ORDER BY picked_at ASC
+       LIMIT ${TAKEN_PICKS_MAX}`
+    )
+    .bind(uuid)
+    .all<TakenRow>();
+
+  const rows = result?.results ?? [];
+  const identities = await readIdentities(
+    db,
+    rows.map((row) => row.picker_uuid)
+  );
+
+  return {
+    status: 200,
+    body: {
+      picks: rows.map((row) => ({
+        id: `${row.picker_uuid}|${row.code}`,
+        code: row.code,
+        card_key: row.card_key,
+        card_name: row.card_name,
+        card_rarity: row.card_rarity,
+        xp: row.xp,
+        picked_at: row.picked_at,
+        picker: {
+          uuid: row.picker_uuid,
+          username:
+            typeof identities[row.picker_uuid]?.username === "string"
+              ? identities[row.picker_uuid].username.trim()
+              : "",
+          avatar:
+            typeof identities[row.picker_uuid]?.profile_picture_id === "string"
+              ? identities[row.picker_uuid].profile_picture_id.trim()
+              : "",
+        },
+      })),
+    },
+  };
+}
+
+/**
+ * `POST /picks/selected/read` - marks picks as told.
+ *
+ * The identifiers are the ones the read returned, so a pick that arrives
+ * between the two calls stays unread instead of being silently swallowed.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {Record<string, unknown>} body - Request body.
+ * @returns {Promise<PickRouteResult>} The result.
+ */
+async function ackTaken(
+  db: D1Database,
+  body: Record<string, unknown>
+): Promise<PickRouteResult> {
+  const uuid = readString(body, "uuid").toLowerCase();
+  const authCode = readString(body, "auth_code").toUpperCase();
+  if (!isWellFormedAuth(uuid, authCode)) {
+    return { status: 400, body: { error: "Le champ 'uuid' ou 'auth_code' est invalide." } };
+  }
+  if (!Array.isArray(body.ids)) {
+    return { status: 400, body: { error: "Le champ 'ids' doit être une liste." } };
+  }
+  if (!(await authenticateForWrite(db, uuid, authCode))) {
+    return { status: 403, body: { error: "Code d'authentification invalide pour cet UUID." } };
+  }
+
+  const now = new Date().toISOString();
+  let read = 0;
+  for (const entry of body.ids.slice(0, TAKEN_PICKS_MAX)) {
+    if (typeof entry !== "string") continue;
+    const [picker, ...rest] = entry.split("|");
+    const code = rest.join("|");
+    if (!UUID_PATTERN.test(picker) || code === "" || code.length > 64) continue;
+    const result = await db
+      .prepare(
+        `UPDATE booster_picks SET read_at = ?
+         WHERE owner_uuid = ? AND picker_uuid = ? AND code = ? AND read_at IS NULL`
+      )
+      .bind(now, uuid, picker, code)
+      .run();
+    read += result?.meta?.changes ?? 0;
+  }
+  return { status: 200, body: { read } };
+}
+
+/**
+ * Answers the friend-pick routes.
+ *
+ * @param {Request} request - Incoming request.
+ * @param {D1Database} db - D1 binding.
+ * @param {string} path - Normalized pathname (no trailing slash).
+ * @returns {Promise<PickRouteResult|null>} The result, or null when the path is not a pick route.
+ */
 export async function handlePickRequest(
   request: Request,
   db: D1Database,
@@ -489,10 +729,15 @@ export async function handlePickRequest(
 ): Promise<PickRouteResult | null> {
   if (!path.startsWith("/picks")) return null;
 
+  // The picks made from the packs of a player are read, everything else is written.
+  if (path === "/picks/selected" && request.method === "GET") {
+    return readTaken(db, new URL(request.url).searchParams);
+  }
+
   if (request.method !== "POST") {
     return { status: 405, body: { error: "Méthode non autorisée." } };
   }
-  if (path !== "/picks/openings" && path !== "/picks/friends") {
+  if (!PICK_WRITE_PATHS.has(path)) {
     return { status: 404, body: { error: "Route introuvable." } };
   }
 
@@ -504,5 +749,14 @@ export async function handlePickRequest(
     return { status: 400, body: { error: "JSON invalide." } };
   }
 
-  return path === "/picks/openings" ? uploadOpenings(db, body) : friendPicks(db, body);
+  switch (path) {
+    case "/picks/openings":
+      return uploadOpenings(db, body);
+    case "/picks/selected":
+      return recordTaken(db, body);
+    case "/picks/selected/read":
+      return ackTaken(db, body);
+    default:
+      return friendPicks(db, body);
+  }
 }
