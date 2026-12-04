@@ -24,6 +24,8 @@
  * Reference: `sql/schema/04-save.sql` and `doc/saves.md`.
  */
 
+import { authenticateForRead, authenticateForWrite, isWellFormedAuth } from "./authService.ts";
+
 /** Uploads kept per account: the older ones are deleted after each insert. */
 export const SAVES_KEPT_PER_ACCOUNT = 5;
 
@@ -38,22 +40,11 @@ export const SAVES_KEPT_PER_ACCOUNT = 5;
  */
 export const MAX_SAVE_BYTES = 1000000;
 
-/** Shape of the `auth_code` generated and checked by the game. */
-const AUTH_CODE_PATTERN = /^[A-Z0-9]{16}$/;
-
-/** Shape of a v4 UUID. */
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
 /** One stored save row. */
 interface SaveRow {
   id: number;
   save_blob: string;
   created_at: string;
-}
-
-/** A `users` row reduced to what authentication needs. */
-interface AuthRow {
-  auth_code: string;
 }
 
 /** Result of one save route, wrapped into a JSON response by `index.ts`. */
@@ -72,83 +63,6 @@ export interface SaveRouteResult {
 function readString(body: Record<string, unknown>, field: string): string {
   const value = body[field];
   return typeof value === "string" ? value.trim() : "";
-}
-
-/**
- * Checks that an authentication pair is well formed before touching the database.
- *
- * @param {string} uuid - Player UUID.
- * @param {string} authCode - Secret code.
- * @returns {boolean} True when both strings have the expected shape.
- */
-function isWellFormedAuth(uuid: string, authCode: string): boolean {
-  return UUID_PATTERN.test(uuid) && AUTH_CODE_PATTERN.test(authCode);
-}
-
-/**
- * Reads the secret code stored for one account.
- *
- * @param {D1Database} db - D1 binding.
- * @param {string} uuid - Player UUID.
- * @returns {Promise<string|null>} The code, or null when the account has no row yet.
- */
-async function readStoredAuthCode(db: D1Database, uuid: string): Promise<string | null> {
-  const row = await db
-    .prepare("SELECT auth_code FROM users WHERE uuid = ?")
-    .bind(uuid)
-    .first<AuthRow>();
-  return row?.auth_code ?? null;
-}
-
-/**
- * Authenticates an upload, creating the `users` row of a brand new account.
- *
- * The insert is the ONLY write that happens before the code was proven valid: an
- * account that does not exist yet has no code to compare with, so the code of the
- * first upload becomes its own (that is how the game gets a code without
- * publishing a trainer card). A concurrent insert is re-read and compared, so two
- * devices racing on the same fresh UUID cannot both impose a code.
- *
- * @param {D1Database} db - D1 binding.
- * @param {string} uuid - Player UUID.
- * @param {string} authCode - Secret code presented by the client.
- * @returns {Promise<boolean>} True when the write is allowed.
- */
-async function authenticateForWrite(
-  db: D1Database,
-  uuid: string,
-  authCode: string
-): Promise<boolean> {
-  const stored = await readStoredAuthCode(db, uuid);
-  if (stored !== null) return stored === authCode;
-
-  try {
-    await db
-      .prepare("INSERT INTO users (uuid, auth_code) VALUES (?, ?)")
-      .bind(uuid, authCode)
-      .run();
-    return true;
-  } catch (error) {
-    // Another request created the row between the read and the insert.
-    console.warn("Save upload: the account row already existed.", error);
-    return (await readStoredAuthCode(db, uuid)) === authCode;
-  }
-}
-
-/**
- * Authenticates a read against the stored code.
- *
- * @param {D1Database} db - D1 binding.
- * @param {string} uuid - Player UUID.
- * @param {string} authCode - Secret code presented by the client.
- * @returns {Promise<boolean>} True when the pair matches.
- */
-async function authenticateForRead(
-  db: D1Database,
-  uuid: string,
-  authCode: string
-): Promise<boolean> {
-  return (await readStoredAuthCode(db, uuid)) === authCode;
 }
 
 /**

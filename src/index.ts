@@ -9,6 +9,7 @@ import {
 import { handleLikesRequest } from "./likeService";
 import { handleLookupRequest } from "./lookupService";
 import { handleSaveRequest } from "./saveService";
+import { handlePickRequest } from "./pickService";
 import { handleTimeRequest } from "./timeService";
 import { handleTradeRequest } from "./tradeService";
 import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService";
@@ -263,6 +264,13 @@ export default {
       const saveResult = await handleSaveRequest(request, db, path);
       if (saveResult) {
         return jsonResponse(saveResult.body, saveResult.status);
+      }
+
+      // Friend picks own `/picks` (`/picks/openings`, `/picks/friends`): the openings a player
+      // uploads, and the up-to-five fresh packs drawn from the friends of another one.
+      const pickResult = await handlePickRequest(request, db, path);
+      if (pickResult) {
+        return jsonResponse(pickResult.body, pickResult.status);
       }
 
       // Likes own `/likes` (`/likes`, `/likes/friend`): the counts and the bonus are server-side,

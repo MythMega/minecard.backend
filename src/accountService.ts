@@ -182,6 +182,7 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
     db.prepare("DELETE FROM favorite WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM wishlist WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM saves WHERE uuid = ?").bind(uuid),
+    db.prepare("DELETE FROM booster_openings WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM users WHERE uuid = ?").bind(uuid),
   ];
 }

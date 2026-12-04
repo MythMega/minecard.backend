@@ -1,0 +1,325 @@
+/**
+ * Friend picks - regression tests of the two routes of `POST /picks/*`.
+ *
+ * The rules these tests keep out:
+ *   - an opening is stored ONCE per `(uuid, code)` and the account keeps ten;
+ *   - a friend pick is a pack of the last ten openings of that friend, at most
+ *     72 h old;
+ *   - a pack the client already received, and a pack already offered by the same
+ *     answer, are never drawn again;
+ *   - five picks at most, each with the pseudo and the avatar of its player.
+ *
+ * No test framework was added: `node --test` ships with Node and the worker has no
+ * dependency. The database is a stand-in that answers the queries of the service,
+ * so the assertions are about the SQL it emits and the answers it returns - not
+ * about D1 itself (the real database is checked through `wrangler dev`).
+ *
+ * Run with `npm test`.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  FRIEND_PICK_MAX_AGE_HOURS,
+  FRIEND_PICKS_MAX,
+  OPENINGS_KEPT_PER_ACCOUNT,
+  handlePickRequest,
+} from "../src/pickService.ts";
+
+const UUID = "6f9619ff-8b86-4111-a42d-00cf4fc964ff";
+const FRIEND = "1d7c1c1e-2a7a-4d1e-9a2b-3c4d5e6f7a8b";
+const OTHER_FRIEND = "2e8d2d2f-3b8b-4e2f-8b3c-4d5e6f7a8b9c";
+const AUTH_CODE = "ABCDEFGH12345678";
+
+/**
+ * Builds an ISO timestamp a given number of hours in the past.
+ *
+ * @param {number} hours - Age, in hours.
+ * @returns {string} The timestamp.
+ */
+function hoursAgo(hours) {
+  return new Date(Date.now() - hours * 3_600_000).toISOString();
+}
+
+/**
+ * Builds one stored opening row.
+ *
+ * @param {string} code - Share code of the pack.
+ * @param {number} ageHours - Age of the opening, in hours.
+ * @param {string} [setId="A1"] - Extension of the pack.
+ * @returns {object} The row.
+ */
+function row(code, ageHours, setId = "A1") {
+  return {
+    code,
+    set_id: setId,
+    opened_at: hoursAgo(ageHours),
+    godpack: 0,
+    cards: JSON.stringify(["A1_1", "A1_2", "A1_3", "A1_4", "A1_5"]),
+  };
+}
+
+/**
+ * Stand-in of the D1 binding.
+ *
+ * @param {object} [options] - Answers.
+ * @param {string|null} [options.authCode=AUTH_CODE] - Code stored for the account.
+ * @param {Record<string, object[]>} [options.openings={}] - Rows per player UUID.
+ * @param {object[]} [options.cards=[]] - Published cards (pseudo and avatar).
+ * @returns {{statements: Array<{sql: string, values: unknown[]}>, prepare: Function}} The fake.
+ */
+function fakeDb({ authCode = AUTH_CODE, openings = {}, cards = [] } = {}) {
+  const statements = [];
+  return {
+    statements,
+    prepare(sql) {
+      const record = { sql, values: [] };
+      statements.push(record);
+      const statement = {
+        async first() {
+          if (/FROM users/.test(sql)) return authCode === null ? null : { auth_code: authCode };
+          return null;
+        },
+        async all() {
+          if (/FROM booster_openings/.test(sql)) {
+            const [uuid, cutoff] = record.values;
+            return {
+              results: (openings[uuid] ?? []).filter((entry) => entry.opened_at >= cutoff),
+            };
+          }
+          if (/FROM cards/.test(sql)) {
+            const wanted = new Set(record.values);
+            return { results: cards.filter((card) => wanted.has(card.uuid)) };
+          }
+          return { results: [] };
+        },
+        async run() {
+          return { success: true, meta: { changes: 1 } };
+        },
+      };
+      return {
+        bind(...values) {
+          record.values = values;
+          return statement;
+        },
+      };
+    },
+  };
+}
+
+/**
+ * Builds the request object the service reads.
+ *
+ * @param {string} path - Route path.
+ * @param {object} body - JSON body.
+ * @param {string} [method="POST"] - HTTP method.
+ * @returns {{method: string, url: string, json: Function}} The request.
+ */
+function request(path, body, method = "POST") {
+  return {
+    method,
+    url: `https://minecard.test${path}`,
+    json: async () => body,
+  };
+}
+
+/**
+ * Keeps the statements that write the openings.
+ *
+ * @param {Array<{sql: string}>} statements - Statements of one call.
+ * @returns {Array<{sql: string, values: unknown[]}>} The opening writes.
+ */
+function openingWrites(statements) {
+  return statements.filter((statement) => /INSERT INTO booster_openings/.test(statement.sql));
+}
+
+test("the upload stores one row per opening, keyed by the account and the code", async () => {
+  const db = fakeDb();
+  const firstOpenedAt = hoursAgo(1);
+  const result = await handlePickRequest(
+    request("/picks/openings", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      openings: [
+        { code: "code-a", set_id: "A1", opened_at: firstOpenedAt, godpack: false, cards: ["A1_1"] },
+        { code: "code-b", set_id: "A2", opened_at: hoursAgo(2), godpack: true, cards: ["A2_1"] },
+      ],
+    }),
+    db,
+    "/picks/openings"
+  );
+
+  assert.equal(result.status, 201);
+  assert.deepEqual(result.body, { stored: 2, kept: OPENINGS_KEPT_PER_ACCOUNT });
+
+  const writes = openingWrites(db.statements);
+  assert.equal(writes.length, 2);
+  // The conflict clause is what makes the client's repeated uploads harmless.
+  assert.match(writes[0].sql, /ON CONFLICT\(uuid, code\) DO UPDATE/);
+  assert.deepEqual(writes[0].values, [
+    UUID,
+    "code-a",
+    "A1",
+    firstOpenedAt,
+    0,
+    JSON.stringify(["A1_1"]),
+  ]);
+
+  const trim = db.statements.find((statement) => /DELETE FROM booster_openings/.test(statement.sql));
+  assert.ok(trim, "the account must be trimmed to its newest openings");
+  assert.match(trim.sql, new RegExp(`LIMIT ${OPENINGS_KEPT_PER_ACCOUNT}`));
+});
+
+test("the upload refuses a malformed body and a wrong secret code", async () => {
+  const badUuid = await handlePickRequest(
+    request("/picks/openings", { uuid: "nope", auth_code: AUTH_CODE, openings: [] }),
+    fakeDb(),
+    "/picks/openings"
+  );
+  assert.equal(badUuid.status, 400);
+
+  const noOpening = await handlePickRequest(
+    request("/picks/openings", { uuid: UUID, auth_code: AUTH_CODE, openings: [] }),
+    fakeDb(),
+    "/picks/openings"
+  );
+  assert.equal(noOpening.status, 400);
+
+  const wrongCode = await handlePickRequest(
+    request("/picks/openings", {
+      uuid: UUID,
+      auth_code: "ZZZZZZZZZZZZZZZZ",
+      openings: [
+        { code: "code-a", set_id: "A1", opened_at: hoursAgo(1), godpack: false, cards: ["A1_1"] },
+      ],
+    }),
+    fakeDb(),
+    "/picks/openings"
+  );
+  assert.equal(wrongCode.status, 403);
+});
+
+test("a friend pick reads the ten newest openings younger than 72 hours", async () => {
+  const db = fakeDb({ openings: { [FRIEND]: [row("fresh", 2), row("old", 100)] } });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", { uuid: UUID, auth_code: AUTH_CODE, friends: [FRIEND], seen: [] }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, 1);
+  assert.equal(result.body.picks[0].code, "fresh");
+  assert.equal(result.body.picks[0].uuid, FRIEND);
+  assert.deepEqual(result.body.picks[0].cards, ["A1_1", "A1_2", "A1_3", "A1_4", "A1_5"]);
+  assert.equal(result.body.max_age_hours, FRIEND_PICK_MAX_AGE_HOURS);
+
+  const read = db.statements.find((statement) => /FROM booster_openings/.test(statement.sql));
+  assert.match(read.sql, new RegExp(`LIMIT ${OPENINGS_KEPT_PER_ACCOUNT}`));
+  const age = (Date.now() - Date.parse(read.values[1])) / 3_600_000;
+  assert.ok(
+    Math.abs(age - FRIEND_PICK_MAX_AGE_HOURS) < 0.1,
+    `the query must cut at ${FRIEND_PICK_MAX_AGE_HOURS} h, not ${age} h`
+  );
+});
+
+test("the same pack is never drawn twice, and a received one is skipped", async () => {
+  const db = fakeDb({ openings: { [FRIEND]: [row("only-one", 1)] } });
+
+  // The same friend twice: one pack only, the second row has nothing left.
+  const twice = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: [FRIEND, FRIEND],
+      seen: [],
+    }),
+    db,
+    "/picks/friends"
+  );
+  assert.equal(twice.body.picks.length, 1);
+
+  // Already received in the last five days: the server never offers it again.
+  const seen = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: [FRIEND],
+      seen: [`${FRIEND}|only-one`],
+    }),
+    fakeDb({ openings: { [FRIEND]: [row("only-one", 1)] } }),
+    "/picks/friends"
+  );
+  assert.equal(seen.body.picks.length, 0);
+});
+
+test("a pick carries the pseudo and the avatar of its player", async () => {
+  const db = fakeDb({
+    openings: { [FRIEND]: [row("code-a", 1)] },
+    cards: [
+      { uuid: FRIEND, username: "Steve", profile_picture_id: "assets/img/profile/a.png" },
+    ],
+  });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", { uuid: UUID, auth_code: AUTH_CODE, friends: [FRIEND], seen: [] }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.body.picks[0].username, "Steve");
+  assert.equal(result.body.picks[0].avatar, "assets/img/profile/a.png");
+});
+
+test("at most five packs are drawn, one per requested friend", async () => {
+  const openings = {};
+  const friends = [];
+  for (let index = 0; index < 6; index += 1) {
+    const uuid = `0000000${index}-0000-4000-8000-00000000000${index}`;
+    friends.push(uuid);
+    openings[uuid] = [row(`code-${index}`, 1)];
+  }
+  const db = fakeDb({ openings });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", { uuid: UUID, auth_code: AUTH_CODE, friends, seen: [] }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.body.picks.length, FRIEND_PICKS_MAX);
+  // The sixth friend was never even read.
+  const reads = db.statements.filter((statement) => /FROM booster_openings/.test(statement.sql));
+  assert.equal(reads.length, FRIEND_PICKS_MAX);
+});
+
+test("a friend pick needs the secret code, and only POST reaches the routes", async () => {
+  const refused = await handlePickRequest(
+    request("/picks/friends", { uuid: UUID, auth_code: AUTH_CODE, friends: [OTHER_FRIEND] }),
+    fakeDb({ authCode: null }),
+    "/picks/friends"
+  );
+  assert.equal(refused.status, 403);
+
+  const wrongMethod = await handlePickRequest(
+    request("/picks/friends", {}, "GET"),
+    fakeDb(),
+    "/picks/friends"
+  );
+  assert.equal(wrongMethod.status, 405);
+
+  const unknown = await handlePickRequest(
+    request("/picks/unknown", {}, "POST"),
+    fakeDb(),
+    "/picks/unknown"
+  );
+  assert.equal(unknown.status, 404);
+
+  const other = await handlePickRequest(
+    request("/cards", {}, "POST"),
+    fakeDb(),
+    "/cards"
+  );
+  assert.equal(other, null);
+});
