@@ -23,6 +23,13 @@
  *   is left. A friend with nothing fresh simply contributes nothing, and the
  *   client keeps an auto-generated pack in that row instead.
  *
+ * HOW A PICK IS PAID
+ *   An opening is stored with the rarity of each of its cards, and a pick is paid
+ *   `1 + rarity` from THAT record: the picker's payload only names the card, so
+ *   claiming a rarer one can no longer raise the amount (`1 + rarity` lands on
+ *   both sides of the friendship). A pack uploaded before the rarities travelled
+ *   with the keys holds no number, and its picks pay the floor.
+ *
  * AUTHENTICATION
  *   `uuid` + `auth_code`, exactly like the online saves (`src/authService.ts`):
  *   an upload may create the account row, a read needs an existing code.
@@ -64,6 +71,17 @@ const OPENINGS_SENT_MAX = 10;
 /** Maximum number of card keys of one pack (a god pack is five, a guard rail is welcome). */
 const CARD_KEYS_MAX = 12;
 
+/** Rarest card a pack can hold: the ceiling of the XP a pick can pay. */
+const CARD_RARITY_MAX = 6;
+
+/**
+ * Rarity a pick pays when its pack does not declare one, in the scale of the game.
+ *
+ * The floor, deliberately: a pack uploaded before the rarities were stored pays what its commonest
+ * card pays instead of trusting the number a picker sends.
+ */
+const CARD_RARITY_MIN = 1;
+
 /**
  * Clock skew tolerated on an `opened_at`, in milliseconds.
  *
@@ -99,13 +117,20 @@ interface IdentityRow {
   profile_picture_id: string;
 }
 
+/** One card of an opening: its collection key, and the rarity the pack really drew. */
+interface SentCard {
+  key: string;
+  /** Rarity of the card in the pack, or null when the upload did not declare one. */
+  rarity: number | null;
+}
+
 /** One opening as the client sends it. */
 interface SentOpening {
   code: string;
   setId: string;
   openedAt: string;
   godpack: boolean;
-  cards: string[];
+  cards: SentCard[];
 }
 
 /** Paths that write something: the only ones a POST may target. */
@@ -163,6 +188,34 @@ function readTimestamp(value: unknown): number {
 }
 
 /**
+ * Reads one card of an opening.
+ *
+ * The key is what a friend may take, the rarity is what the pick pays (`1 + rarity`): it is stored
+ * WITH the card so the amount comes from the pack the owner opened, never from the payload of the
+ * player who takes a card from it.
+ *
+ * A plain key string is the shape older clients sent, and is still accepted: it is stored with no
+ * rarity, and a pick made from it pays the floor instead of trusting the picker.
+ *
+ * @param {unknown} value - Entry of the `cards` list.
+ * @returns {SentCard|null} The card, or null when it cannot be stored.
+ */
+function normalizeSentCard(value: unknown): SentCard | null {
+  if (typeof value === "string") {
+    const key = readCardKey(value);
+    return key === "" ? null : { key, rarity: null };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entry = value as Record<string, unknown>;
+  const key = readCardKey(entry.key);
+  if (key === "") return null;
+  const rarity = Math.trunc(Number(entry.rarity));
+  const usable =
+    Number.isInteger(rarity) && rarity >= CARD_RARITY_MIN && rarity <= CARD_RARITY_MAX;
+  return { key, rarity: usable ? rarity : null };
+}
+
+/**
  * Normalizes one opening sent by the client.
  *
  * An opening dated in the future would stay "younger than 72 hours" forever, so the same pack would
@@ -184,8 +237,8 @@ function normalizeOpening(value: unknown, now: number = Date.now()): SentOpening
 
   const cards = Array.isArray(entry.cards)
     ? entry.cards
-        .map((key) => (typeof key === "string" ? key.trim() : ""))
-        .filter((key) => key !== "" && key.length <= 160)
+        .map((card) => normalizeSentCard(card))
+        .filter((card): card is SentCard => card !== null)
     : [];
   if (cards.length === 0 || cards.length > CARD_KEYS_MAX) return null;
 
@@ -254,21 +307,36 @@ function normalizeSeen(value: unknown): Set<string> {
 }
 
 /**
- * Parses the stored card keys of one opening.
+ * Parses the stored cards of one opening.
+ *
+ * Both shapes are read: the `{ key, rarity }` of this version, and the plain key strings older
+ * uploads hold. A row stored with strings has no rarity, so its picks pay the floor.
+ *
+ * @param {unknown} value - `cards` column.
+ * @returns {SentCard[]} The cards, or an empty list when the column cannot be read.
+ */
+function parsePackCards(value: unknown): SentCard[] {
+  if (typeof value !== "string" || value === "") return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed)
+      ? parsed
+          .map((card) => normalizeSentCard(card))
+          .filter((card): card is SentCard => card !== null)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Reads the card keys of one stored opening.
  *
  * @param {unknown} value - `cards` column.
  * @returns {string[]} The keys, or an empty list when the column cannot be read.
  */
 function parseCards(value: unknown): string[] {
-  if (typeof value !== "string" || value === "") return [];
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed)
-      ? parsed.filter((key): key is string => typeof key === "string" && key !== "")
-      : [];
-  } catch {
-    return [];
-  }
+  return parsePackCards(value).map((card) => card.key);
 }
 
 /**
@@ -537,6 +605,23 @@ export function pickXp(rarity: number): number {
 }
 
 /**
+ * Rarity a pick is paid with: the one the PACK drew, never the one the picker claims.
+ *
+ * The picker only names a card. Its amount comes from the opening the owner uploaded, so a client
+ * that reports a common card as a legendary is paid a common card's XP on both sides of the
+ * friendship. A pack stored without rarities (an upload older than this rule) pays the floor.
+ *
+ * @param {SentCard[]} cards - Cards of the pack, as stored.
+ * @param {string} key - Key of the card being picked.
+ * @returns {number|null} The rarity (1 to 6), or null when the pack does not hold that card.
+ */
+function packRarity(cards: SentCard[], key: string): number | null {
+  const found = cards.find((card) => card.key === key);
+  if (!found) return null;
+  return found.rarity ?? CARD_RARITY_MIN;
+}
+
+/**
  * Reads a collection key.
  *
  * `readToken()` cannot be used here: the keys the game builds carry SPACES
@@ -557,19 +642,19 @@ function readCardKey(value: unknown): string {
  *
  * The worker never resolves the card: the key is the collection key the game
  * wrote, and the name is only a fallback for an owner whose catalogue does not
- * hold it yet.
+ * hold it yet. The rarity a body may still carry is IGNORED on purpose:
+ * `recordTaken()` prices the pick from the pack it was stored from.
  *
  * @param {unknown} value - Raw `card` field.
- * @returns {{key: string, name: string, rarity: number}|null} The card, or null.
+ * @returns {{key: string, name: string}|null} The card, or null.
  */
-function normalizeTakenCard(value: unknown): { key: string; name: string; rarity: number } | null {
+function normalizeTakenCard(value: unknown): { key: string; name: string } | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const entry = value as Record<string, unknown>;
   const key = readCardKey(entry.key);
-  const rarity = Math.trunc(Number(entry.rarity));
-  if (key === "" || !Number.isInteger(rarity) || rarity < 1 || rarity > 6) return null;
+  if (key === "") return null;
   const name = typeof entry.name === "string" ? entry.name.trim().slice(0, CARD_NAME_MAX) : "";
-  return { key, name, rarity };
+  return { key, name };
 }
 
 /**
@@ -614,14 +699,15 @@ async function recordTaken(
     return { status: 409, body: { error: "Ce pack n'appartient pas à ce joueur." } };
   }
 
-  // The card has to be one of the cards THAT pack held. The rarity is not stored
-  // beside the keys, so this is what stops a picker from claiming the rarest card
-  // of a pack of commons: the XP of both sides of the friendship is `1 + rarity`.
-  if (!parseCards(opening.cards).includes(card.key)) {
+  // The card has to be one of the cards THAT pack held, and the pack is what says
+  // how rare it is: the XP of both sides of the friendship is `1 + rarity`, priced
+  // from the opening, never from a number the picker sends.
+  const rarity = packRarity(parsePackCards(opening.cards), card.key);
+  if (rarity === null) {
     return { status: 409, body: { error: "Cette carte ne vient pas de ce pack." } };
   }
 
-  const xp = pickXp(card.rarity);
+  const xp = pickXp(rarity);
   const result = await db
     .prepare(
       `INSERT INTO booster_picks
@@ -629,7 +715,7 @@ async function recordTaken(
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(picker_uuid, code) DO NOTHING`
     )
-    .bind(uuid, code, owner, card.key, card.name, card.rarity, xp, new Date().toISOString())
+    .bind(uuid, code, owner, card.key, card.name, rarity, xp, new Date().toISOString())
     .run();
 
   const stored = (result?.meta?.changes ?? 0) > 0;

@@ -7,7 +7,8 @@
  *     72 h old;
  *   - a pack the client already received, and a pack already offered by the same
  *     answer, are never drawn again;
- *   - five picks at most, each with the pseudo and the avatar of its player.
+ *   - five picks at most, each with the pseudo and the avatar of its player;
+ *   - a pick is paid the rarity of its PACK, never the one its picker claims.
  *
  * No test framework was added: `node --test` ships with Node and the worker has no
  * dependency. The database is a stand-in that answers the queries of the service,
@@ -55,7 +56,14 @@ function row(code, ageHours, setId = "A1") {
     set_id: setId,
     opened_at: hoursAgo(ageHours),
     godpack: 0,
-    cards: JSON.stringify(["A1_1", "A1_2", "A1_3", "A1_4", "A1_5"]),
+    // The pack carries the rarity of each of its cards: that is what a pick is paid with.
+    cards: JSON.stringify([
+      { key: "A1_1", rarity: 1 },
+      { key: "A1_2", rarity: 2 },
+      { key: "A1_3", rarity: 3 },
+      { key: "A1_4", rarity: 4 },
+      { key: "A1_5", rarity: 5 },
+    ]),
   };
 }
 
@@ -146,7 +154,14 @@ test("the upload stores one row per opening, keyed by the account and the code",
       uuid: UUID,
       auth_code: AUTH_CODE,
       openings: [
-        { code: "code-a", set_id: "A1", opened_at: firstOpenedAt, godpack: false, cards: ["A1_1"] },
+        {
+          code: "code-a",
+          set_id: "A1",
+          opened_at: firstOpenedAt,
+          godpack: false,
+          cards: [{ key: "A1_1", rarity: 3 }],
+        },
+        // The shape older clients send: a plain key is still accepted, with no rarity.
         { code: "code-b", set_id: "A2", opened_at: hoursAgo(2), godpack: true, cards: ["A2_1"] },
       ],
     }),
@@ -167,8 +182,11 @@ test("the upload stores one row per opening, keyed by the account and the code",
     "A1",
     firstOpenedAt,
     0,
-    JSON.stringify(["A1_1"]),
+    // The rarity travels WITH the key: this is what a pick from that pack is paid with.
+    JSON.stringify([{ key: "A1_1", rarity: 3 }]),
   ]);
+  // A legacy upload keeps its card, with no rarity to trust later.
+  assert.deepEqual(writes[1].values[5], JSON.stringify([{ key: "A2_1", rarity: null }]));
 
   const trim = db.statements.find((statement) => /DELETE FROM booster_openings/.test(statement.sql));
   assert.ok(trim, "the account must be trimmed to its newest openings");
@@ -238,7 +256,10 @@ test("a pick must name a card that pack really held", async () => {
 
 test("a card key with spaces is accepted when its pack really holds it", async () => {
   // The keys the game builds look like this one: a strict token reader refused EVERY real pick.
-  const cards = JSON.stringify(["SERIE-A1 _ P003_classic", "SERIE-A1 _ D007_classic"]);
+  const cards = JSON.stringify([
+    { key: "SERIE-A1 _ P003_classic", rarity: 3 },
+    { key: "SERIE-A1 _ D007_classic", rarity: 1 },
+  ]);
   const db = fakeDb({
     openings: {
       [FRIEND]: [{ code: "pack-real", set_id: "A1", opened_at: hoursAgo(2), godpack: 0, cards }],
@@ -261,6 +282,98 @@ test("a card key with spaces is accepted when its pack really holds it", async (
   assert.deepEqual(result.body, { stored: true, xp: 4 });
   const insert = db.statements.find((statement) => /INSERT INTO booster_picks/.test(statement.sql));
   assert.equal(insert.values[3], "SERIE-A1 _ P003_classic");
+});
+
+test("the XP of a pick comes from the pack, never from the rarity the picker claims", async () => {
+  const cards = JSON.stringify([
+    { key: "A1_1", rarity: 1 },
+    { key: "A1_2", rarity: 4 },
+  ]);
+
+  /**
+   * Takes one card from that pack.
+   *
+   * @param {string} key - Card being taken.
+   * @param {unknown} rarity - Rarity the picker claims in its own payload.
+   * @returns {Promise<{status: number, body: object, stored: object|null}>} The answer.
+   */
+  const take = async (key, rarity) => {
+    const db = fakeDb({
+      openings: {
+        [FRIEND]: [
+          { code: "pack-a", set_id: "A1", opened_at: hoursAgo(2), godpack: 0, cards },
+        ],
+      },
+    });
+    const result = await handlePickRequest(
+      request("/picks/selected", {
+        uuid: UUID,
+        auth_code: AUTH_CODE,
+        owner: FRIEND,
+        code: "pack-a",
+        card: { key, name: "Carte", rarity },
+      }),
+      db,
+      "/picks/selected"
+    );
+    const insert = db.statements.find((statement) =>
+      /INSERT INTO booster_picks/.test(statement.sql)
+    );
+    return {
+      status: result.status,
+      body: result.body,
+      stored: insert ? { rarity: insert.values[5], xp: insert.values[6] } : null,
+    };
+  };
+
+  // A common card claimed as a legendary: the pack is what pays, so both sides get 2, not 7.
+  const forged = await take("A1_1", 6);
+  assert.equal(forged.status, 201);
+  assert.deepEqual(forged.body, { stored: true, xp: 2 });
+  assert.deepEqual(forged.stored, { rarity: 1, xp: 2 });
+
+  // The claim is ignored the other way round too: a legendary is worth what its pack says.
+  const honest = await take("A1_2", 1);
+  assert.deepEqual(honest.body, { stored: true, xp: 5 });
+  assert.deepEqual(honest.stored, { rarity: 4, xp: 5 });
+
+  // A body without any rarity is priced the same: the field cannot change the amount at all.
+  const silent = await take("A1_2", undefined);
+  assert.equal(silent.status, 201);
+  assert.deepEqual(silent.body, { stored: true, xp: 5 });
+});
+
+test("a pack stored without rarities pays the floor, not what the picker claims", async () => {
+  // The shape older uploads hold: keys only. Nothing in the row says how rare the card is, so the
+  // pick is paid the smallest amount instead of trusting the client that took it.
+  const db = fakeDb({
+    openings: {
+      [FRIEND]: [
+        {
+          code: "pack-old",
+          set_id: "A1",
+          opened_at: hoursAgo(2),
+          godpack: 0,
+          cards: JSON.stringify(["A1_1", "A1_2"]),
+        },
+      ],
+    },
+  });
+
+  const result = await handlePickRequest(
+    request("/picks/selected", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      owner: FRIEND,
+      code: "pack-old",
+      card: { key: "A1_2", name: "Carte", rarity: 6 },
+    }),
+    db,
+    "/picks/selected"
+  );
+
+  assert.equal(result.status, 201);
+  assert.deepEqual(result.body, { stored: true, xp: 2 });
 });
 
 test("an opening dated in the future is refused instead of stored", async () => {

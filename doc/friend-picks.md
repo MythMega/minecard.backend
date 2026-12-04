@@ -99,7 +99,7 @@ avec la **même** XP d'amitié. Trois routes le font, et l'XP est **stockée ave
 
 Côté jeu, `MinePickManager.pick()` crédite l'amitié du pioché (`1 + rareté`) puis **rapporte** la
 pioche ; `FriendPickManager.refreshTaken()` lit celles faites chez soi, crédite l'amitié du pioché
-avec l'`xp` **stocké** (jamais recalculé), publie `FRIEND_PICK_TAKEN` — le jeu annonce « X a pioché
+avec l'`xp` **stocké** (jamais recalculé), publie `FRIEND_PICK_TAKEN` — le jeu annonce « X, ton ami, a pioché
 <carte> depuis ton booster » — puis accuse réception. Un rapport qui n'a pas pu partir attend dans
 `user_state["friendPicks"].outbox` et repart au démarrage suivant.
 
