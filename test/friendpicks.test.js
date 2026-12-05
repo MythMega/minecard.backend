@@ -7,7 +7,9 @@
  *     72 h old;
  *   - a pack the client already received, and a pack already offered by the same
  *     answer, are never drawn again;
- *   - five picks at most, each with the pseudo and the avatar of its player;
+ *   - ten picks at most, each with the pseudo and the avatar of its player;
+ *   - `preferred_set` narrows a friend's draw to that extension when the friend
+ *     has a fresh pack there, and never empties the answer when it does not;
  *   - a pick is paid the rarity of its PACK, never the one its picker claims.
  *
  * No test framework was added: `node --test` ships with Node and the worker has no
@@ -489,10 +491,10 @@ test("a pick carries the pseudo and the avatar of its player", async () => {
   assert.equal(result.body.picks[0].avatar, "assets/img/profile/a.png");
 });
 
-test("at most five packs are drawn, one per requested friend", async () => {
+test("at most ten packs are drawn, one per requested friend", async () => {
   const openings = {};
   const friends = [];
-  for (let index = 0; index < 6; index += 1) {
+  for (let index = 0; index < FRIEND_PICKS_MAX + 2; index += 1) {
     const uuid = `0000000${index}-0000-4000-8000-00000000000${index}`;
     friends.push(uuid);
     openings[uuid] = [row(`code-${index}`, 1)];
@@ -505,8 +507,9 @@ test("at most five packs are drawn, one per requested friend", async () => {
     "/picks/friends"
   );
 
+  assert.equal(FRIEND_PICKS_MAX, 10, "the Mine Pick board holds ten rows");
   assert.equal(result.body.picks.length, FRIEND_PICKS_MAX);
-  // The sixth friend was never even read.
+  // The extra friends were never even read.
   const reads = db.statements.filter((statement) => /FROM booster_openings/.test(statement.sql));
   assert.equal(reads.length, FRIEND_PICKS_MAX);
 });
@@ -539,4 +542,96 @@ test("a friend pick needs the secret code, and only POST reaches the routes", as
     "/cards"
   );
   assert.equal(other, null);
+});
+
+test("a friend drawn ten times brings ten different packs", async () => {
+  // The client draws each row on its own, so the same friend can fill the whole board: every row
+  // must still be a DIFFERENT draw of that friend's packs, never the same one repeated.
+  const openings = {
+    [FRIEND]: Array.from({ length: FRIEND_PICKS_MAX }, (_value, index) => row(`code-${index}`, 1)),
+  };
+  const db = fakeDb({ openings });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: Array.from({ length: FRIEND_PICKS_MAX }, () => FRIEND),
+      seen: [],
+    }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, FRIEND_PICKS_MAX);
+  assert.ok(result.body.picks.every((pick) => pick.uuid === FRIEND));
+  assert.equal(
+    new Set(result.body.picks.map((pick) => pick.code)).size,
+    FRIEND_PICKS_MAX,
+    "two rows may not show the same pack"
+  );
+});
+
+test("a preferred extension narrows the draw of a friend who opened one", async () => {
+  // Both packs are fresh, and the one of the preferred extension is the OLDER of the two: only the
+  // preference can explain why it comes back.
+  const db = fakeDb({ openings: { [FRIEND]: [row("a1-pack", 5, "A1"), row("a2-pack", 1, "A2")] } });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: [FRIEND],
+      seen: [],
+      preferred_set: "A2",
+    }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, 1);
+  assert.equal(result.body.picks[0].code, "a2-pack");
+  assert.equal(result.body.picks[0].set_id, "A2");
+});
+
+test("a friend without the preferred extension still gives a pack", async () => {
+  const db = fakeDb({ openings: { [FRIEND]: [row("only-a1", 2, "A1")] } });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: [FRIEND],
+      seen: [],
+      preferred_set: "A2",
+    }),
+    db,
+    "/picks/friends"
+  );
+
+  // The preference is a hint: no A2 pack means the friend's A1 pack, never nothing.
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, 1);
+  assert.equal(result.body.picks[0].set_id, "A1");
+});
+
+test("an unusable preferred_set is ignored instead of refusing the answer", async () => {
+  for (const preferred of [42, "", "bad value!", "A".repeat(64)]) {
+    const result = await handlePickRequest(
+      request("/picks/friends", {
+        uuid: UUID,
+        auth_code: AUTH_CODE,
+        friends: [FRIEND],
+        seen: [],
+        preferred_set: preferred,
+      }),
+      fakeDb({ openings: { [FRIEND]: [row("a1-pack", 1, "A1")] } }),
+      "/picks/friends"
+    );
+
+    assert.equal(result.status, 200, `"${preferred}" must not refuse the request`);
+    assert.equal(result.body.picks.length, 1);
+  }
 });

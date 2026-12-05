@@ -11,7 +11,7 @@
  *     client sends at UTC midnight, with the packs of the day it just lived, and what makes the new
  *     day different from the old one;
  *   - a friend with nothing fresh simply contributes nothing, and a pack too old is invisible;
- *   - at most five packs, never the player's own UUID, never the same pack twice;
+ *   - at most ten packs, never the player's own UUID, never the same pack twice;
  *   - a wrong secret code, a malformed body and a wrong method are refused.
  *
  * USAGE
@@ -359,8 +359,8 @@ async function run() {
 
   const many = await askPicks(carol, [alice.uuid, bob.uuid, dave.uuid, alice.uuid, bob.uuid, dave.uuid, alice.uuid]);
   check(
-    "au plus cinq packs par réponse",
-    many.status === 200 && many.body.picks.length <= 5,
+    "au plus dix packs par réponse",
+    many.status === 200 && many.body.picks.length <= 10,
     many.body?.picks?.length
   );
 

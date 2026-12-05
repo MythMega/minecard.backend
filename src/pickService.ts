@@ -2,7 +2,7 @@
  * Friend picks ("Picks d'amis") - MineCards backend.
  *
  * A Mine Pick board holds ten packs, and its first rows may be packs a followed
- * player really opened: the client asks for up to five, and each one is a pack of
+ * player really opened: the client asks for up to ten, and each one is a pack of
  * a friend, less than 72 h old, with its five cards and the identity of the
  * player it comes from.
  *
@@ -22,6 +22,14 @@
  *   two picks can never be the same pack, and one is drawn at random among what
  *   is left. A friend with nothing fresh simply contributes nothing, and the
  *   client keeps an auto-generated pack in that row instead.
+ *
+ * THE PREFERRED EXTENSION
+ *   The body may carry `preferred_set`, the extension the player chose in the
+ *   settings. It is a hint, never a filter: for each friend the draw happens
+ *   among the fresh packs of that extension when the friend opened one, and
+ *   among all of them otherwise. A friend who never opened it still gives a
+ *   pack, and a client that does not send the field gets exactly the previous
+ *   behaviour.
  *
  * HOW A PICK IS PAID
  *   An opening is stored with the rarity of each of its cards, and a pick is paid
@@ -48,13 +56,16 @@ import {
 export const OPENINGS_KEPT_PER_ACCOUNT = 10;
 
 /** Maximum number of friend packs one request may return (the board has ten rows). */
-export const FRIEND_PICKS_MAX = 5;
+export const FRIEND_PICKS_MAX = 10;
 
 /** Maximum age of a pack a friend pick may take, in hours. */
 export const FRIEND_PICK_MAX_AGE_HOURS = 72;
 
 /** Maximum number of already-received identifiers a client may send. */
 export const FRIEND_PICKS_MAX_SEEN = 500;
+
+/** Longest `preferred_set` accepted: an extension id, the same shape an opening stores. */
+const PREFERRED_SET_MAX = 40;
 
 /** Maximum number of cards one read of a pack owner may return (and one ack may mark). */
 export const TAKEN_PICKS_MAX = 20;
@@ -273,7 +284,7 @@ function normalizeOpenings(value: unknown): SentOpening[] | null {
 /**
  * Normalizes the friend UUIDs of a request.
  *
- * The same friend may appear twice on purpose: the client draws five friends and
+ * The same friend may appear twice on purpose: the client draws ten friends and
  * two rows may come from the same player, as long as they are two different
  * packs. Duplicates are kept, the cap and the shape are not.
  *
@@ -507,6 +518,9 @@ async function uploadOpenings(
 /**
  * `POST /picks/friends` - draws one fresh pack per requested friend.
  *
+ * `preferred_set` narrows each friend's draw to that extension when the friend has a fresh pack
+ * there; it is optional, never required and never refused.
+ *
  * @param {D1Database} db - D1 binding.
  * @param {Record<string, unknown>} body - Request body.
  * @returns {Promise<PickRouteResult>} The result.
@@ -533,6 +547,9 @@ async function friendPicks(
   }
 
   const seen = normalizeSeen(body.seen);
+  // A hint, never a filter, and never a reason to refuse the answer: an unusable value is dropped,
+  // because losing the packs of the day over a preference would be the wrong trade.
+  const preferredSet = readToken(body.preferred_set, PREFERRED_SET_MAX);
   const cutoff = new Date(Date.now() - FRIEND_PICK_MAX_AGE_HOURS * 3_600_000).toISOString();
   // `uuid|code` already offered by THIS answer: two rows for the same friend must
   // never show the same pack twice.
@@ -555,7 +572,14 @@ async function friendPicks(
     });
     if (candidates.length === 0) continue;
 
-    const row = drawOne(candidates);
+    // The extension the player asked for, when that friend recently opened one: the draw is
+    // narrowed to it so the board really shows what the settings promise. A friend with no such
+    // pack still gives one of theirs, so the preference can never empty the answer.
+    const preferred =
+      preferredSet === ""
+        ? []
+        : candidates.filter((candidate) => candidate.set_id === preferredSet);
+    const row = drawOne(preferred.length > 0 ? preferred : candidates);
     taken.add(`${friend}|${row.code}`);
     picks.push({
       uuid: friend,

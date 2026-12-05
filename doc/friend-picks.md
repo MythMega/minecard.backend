@@ -61,13 +61,20 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
   "uuid": "…",
   "auth_code": "…",
   "friends": ["…", "…"],
-  "seen": ["<uuid>|<code>", "…"]
+  "seen": ["<uuid>|<code>", "…"],
+  "preferred_set": "A2"
 }
 ```
 
 - `friends` : les amis tirés par le client (le même peut apparaître plusieurs fois : deux lignes
-  peuvent venir du même joueur, jamais du même pack). Cinq au maximum.
+  peuvent venir du même joueur, jamais du même pack). Dix au maximum, comme les lignes du plateau.
 - `seen` : les identifiants `<uuid>|<code>` des packs déjà reçus pendant les cinq derniers jours.
+- `preferred_set` (facultatif) : l'extension choisie par le joueur dans Paramètres › Jeu. Ce n'est
+  pas un filtre : pour chaque ami, le tirage se fait parmi ses packs frais **de cette extension**
+  s'il en a un, et parmi tous les autres sinon. Un ami qui n'a rien ouvert dans cette extension
+  donne quand même un pack, donc la préférence ne peut jamais vider la réponse ; une valeur
+  inutilisable est ignorée (pas de refus), parce que perdre la réponse entière pour une préférence
+  serait le mauvais échange. Une requête sans le champ se comporte exactement comme avant.
 - Pour chaque ami : les **dix dernières ouvertures de moins de 72 h**, moins celles déjà reçues,
   moins celles déjà tirées dans cette réponse ; une est tirée au hasard. Un ami sans pack frais
   n'apporte simplement rien, et le client garde un pack auto-généré à cette ligne.
@@ -126,16 +133,16 @@ viennent de `cards`, que le joueur a déjà publiée.
 
 `js/business/FriendPickManager.js` :
 
-- choisit cinq amis au hasard dans la liste suivie (répétitions autorisées) au premier chargement du
-  jour, envoie la liste et les packs déjà reçus, et **écrit le résultat dans la sauvegarde**
-  (`user_state["friendPicks"]`) ;
+- choisit dix amis au hasard dans la liste suivie (répétitions autorisées) au premier chargement du
+  jour, envoie la liste, les packs déjà reçus et l'extension préférée (`preferred_set`), et **écrit
+  le résultat dans la sauvegarde** (`user_state["friendPicks"]`) ;
 - garde les codes des packs reçus **cinq jours** et les renvoie au worker, pour ne pas les revoir ;
 - envoie au worker les dix dernières ouvertures locales, au démarrage et après chaque ouverture ;
 - publie `FRIEND_PICKS_UPDATED`, ce qui déclenche une **sauvegarde automatique** (désactivable avec
   les autres sources dans les options développeur : source `friendpick`).
 
-`MinePickManager` place ces packs **en tête du plateau** (les lignes 1 à 5), remplace les packs
-simulés correspondants, et complète avec les packs auto-générés s'il y en a moins de cinq.
+`MinePickManager` place ces packs **en tête du plateau** (les lignes 1 à 10), remplace les packs
+simulés correspondants, et complète avec les packs auto-générés s'il y en a moins de dix.
 `MinePick` pioche une carte normalement, puis crédite l'amitié du joueur concerné de
 `1 + rareté de la carte piochée` XP, et rapporte la pioche au worker (`POST /picks/selected`) pour
 que le propriétaire du pack crédite **la même** XP de son côté et reçoive la notification.
