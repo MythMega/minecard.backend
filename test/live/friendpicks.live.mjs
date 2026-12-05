@@ -21,15 +21,17 @@
  *
  * OPTIONS (or the matching environment variable)
  *   --url=<base>        Worker origin to test.     WORKER_URL (default http://127.0.0.1:8787)
- *   --prefix=<text>     Username prefix of the accounts created. LIVE_PREFIX (default "PICKS")
+ *   --prefix=<text>     Username prefix of the accounts created. LIVE_PREFIX (default
+ *                       "TESTUSERBDD", so the cleanup script below always finds them)
  *   --prod              Target the PRODUCTION database instead of the disposable one. The script
  *                       never deletes anything, but it does create accounts, openings and their
  *                       published cards, so the test database is the default on purpose.
  *
  * WHAT IT LEAVES BEHIND
  *   `<prefix> <run> …` accounts (their `users` row, their published `cards` row) and the openings
- *   they uploaded. Nothing is deleted: the targeted cleanup is
- *   `sql/schema/admin/clean_test_accounts.sql` (see the reminder printed at the end).
+ *   they uploaded. Nothing is deleted: the default `TESTUSERBDD` prefix marks them for the
+ *   targeted cleanup `sql/schema/admin/clean_testuserbdd_accounts.sql` (see the reminder printed
+ *   at the end).
  *
  * EXIT CODE
  *   0 when every check passed, 1 otherwise (each failure is printed with its status).
@@ -56,7 +58,7 @@ function readOptions(argv) {
   };
   return {
     url: read("url", "WORKER_URL", "http://127.0.0.1:8787").replace(/\/+$/, ""),
-    prefix: read("prefix", "LIVE_PREFIX", "PICKS"),
+    prefix: read("prefix", "LIVE_PREFIX", "TESTUSERBDD"),
     testDb: !flags.has("prod"),
   };
 }
@@ -357,11 +359,27 @@ async function run() {
     JSON.stringify(own.body)
   );
 
-  const many = await askPicks(carol, [alice.uuid, bob.uuid, dave.uuid, alice.uuid, bob.uuid, dave.uuid, alice.uuid]);
+  // --- Le plafond : dix lignes, deux amis, plus de dix packs disponibles ---------------------
+  // Dave opened ten fresh packs and Alice three: thirteen packs for ten rows. The answer must hold
+  // exactly ten of them, drawn from those two friends, and never the same pack twice.
+  const capFriends = [
+    ...Array.from({ length: 7 }, () => dave.uuid),
+    ...Array.from({ length: 3 }, () => alice.uuid),
+  ];
+  const capped = await askPicks(carol, capFriends);
+  const cappedPicks = capped.body?.picks ?? [];
+  const cappedCodes = cappedPicks.map((pick) => `${pick.uuid}|${pick.code}`);
   check(
-    "au plus dix packs par réponse",
-    many.status === 200 && many.body.picks.length <= 10,
-    many.body?.picks?.length
+    "dix lignes, deux amis, treize packs disponibles : exactement dix packs",
+    capped.status === 200 && cappedPicks.length === 10,
+    `${capped.status} ${cappedPicks.length} pack(s)`
+  );
+  check(
+    "les dix lignes sont dix packs différents, sept de Dave et trois d'Alice",
+    new Set(cappedCodes).size === cappedPicks.length
+      && cappedPicks.filter((pick) => pick.uuid === dave.uuid).length === 7
+      && cappedPicks.filter((pick) => pick.uuid === alice.uuid).length === 3,
+    JSON.stringify(cappedCodes)
   );
 
   // --- POST /picks/selected : la carte prise chez Alice, et ce qu'Alice en reçoit ------------
@@ -375,6 +393,8 @@ async function run() {
     `${beforePick.status} ${JSON.stringify(beforePick.body)}`
   );
 
+  // `rarity: 3` is on purpose: the worker must NOT trust the rarity a client sends (the "block XP
+  // cheat" fix). These cards are stored as plain keys, with no rarity, so the pick pays the floor.
   const takenCard = { key: firstPick.cards[0], name: "Carte prise", rarity: 3 };
   const reported = await call("POST", "/picks/selected", {
     uuid: carol.uuid,
@@ -384,8 +404,8 @@ async function run() {
     card: takenCard,
   });
   check(
-    "Carol rapporte la carte prise (201, 4 XP)",
-    reported.status === 201 && reported.body.stored === true && reported.body.xp === 4,
+    "Carol rapporte la carte prise (201, 2 XP : la rareté envoyée par le client est ignorée)",
+    reported.status === 201 && reported.body.stored === true && reported.body.xp === 2,
     `${reported.status} ${JSON.stringify(reported.body)}`
   );
 
@@ -447,12 +467,12 @@ async function run() {
   );
   const told = ownerRead.body?.picks ?? [];
   check(
-    "le propriétaire reçoit la carte prise et qui l'a prise",
+    "le propriétaire reçoit la carte prise, sa rareté réelle et qui l'a prise",
     ownerRead.status === 200
       && told.length === 1
       && told[0].picker.username === carol.username
-      && told[0].card_rarity === 3
-      && told[0].xp === 4
+      && told[0].card_rarity === 1
+      && told[0].xp === 2
       && told[0].card_key === takenCard.key,
     JSON.stringify(told)
   );
@@ -524,7 +544,8 @@ if (failed > 0) {
   console.log(`${failed} échec(s).`);
 }
 console.log(
-  `Comptes créés : "${OPTIONS.prefix} ${RUN} …". Nettoyage ciblé : ` +
-    "sql/schema/admin/clean_test_accounts.sql"
+      `Comptes créés : "${OPTIONS.prefix} ${RUN} …". Nettoyage ciblé : ` +
+    "sql/schema/admin/clean_testuserbdd_accounts.sql " +
+    "(il supprime les pseudos qui contiennent TESTUSERBDD)"
 );
 process.exit(failed === 0 ? 0 : 1);

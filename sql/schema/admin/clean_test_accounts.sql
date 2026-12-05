@@ -43,6 +43,10 @@ SELECT 'wishlist' AS table_name, COUNT(*) AS rows_to_delete FROM wishlist WHERE 
 SELECT 'saves' AS table_name, COUNT(*) AS rows_to_delete FROM saves WHERE uuid IN (SELECT uuid FROM _test_accounts);
 SELECT 'trades' AS table_name, COUNT(*) AS rows_to_delete FROM trades
  WHERE initiator_uuid IN (SELECT uuid FROM _test_accounts) OR responder_uuid IN (SELECT uuid FROM _test_accounts);
+SELECT 'booster_openings' AS table_name, COUNT(*) AS rows_to_delete FROM booster_openings
+ WHERE uuid IN (SELECT uuid FROM _test_accounts);
+SELECT 'booster_picks' AS table_name, COUNT(*) AS rows_to_delete FROM booster_picks
+ WHERE picker_uuid IN (SELECT uuid FROM _test_accounts) OR owner_uuid IN (SELECT uuid FROM _test_accounts);
 SELECT 'like_daily_target' AS table_name, COUNT(*) AS rows_to_delete FROM like_daily_target
  WHERE liker_uuid IN (SELECT uuid FROM _test_accounts) OR target_uuid IN (SELECT uuid FROM _test_accounts);
 
@@ -57,6 +61,13 @@ DELETE FROM saves WHERE uuid IN (SELECT uuid FROM _test_accounts);
 
 DELETE FROM trades
  WHERE initiator_uuid IN (SELECT uuid FROM _test_accounts) OR responder_uuid IN (SELECT uuid FROM _test_accounts);
+
+-- Friend picks: the packs the account uploaded, and the cards picked in packs (theirs, and the ones
+-- taken from them). Both tables carry an ON DELETE CASCADE on `users`, but the script never relies
+-- on it: it deletes its children itself.
+DELETE FROM booster_picks
+ WHERE picker_uuid IN (SELECT uuid FROM _test_accounts) OR owner_uuid IN (SELECT uuid FROM _test_accounts);
+DELETE FROM booster_openings WHERE uuid IN (SELECT uuid FROM _test_accounts);
 
 DELETE FROM cards WHERE uuid IN (SELECT uuid FROM _test_accounts);
 DELETE FROM users WHERE uuid IN (SELECT uuid FROM _test_accounts);
