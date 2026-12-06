@@ -539,7 +539,13 @@ async function friendPicks(
   if (friends === null) {
     return {
       status: 400,
-      body: { error: `Le champ 'friends' doit être une liste d'au plus ${FRIEND_PICKS_MAX} UUID.` },
+      // This 400 is about the SHAPE only: a longer list is truncated by `normalizeFriends()`, never
+      // refused, so the message must not promise a limit that is silently applied.
+      body: {
+        error:
+          `Le champ 'friends' doit être une liste d'UUID ; les entrées au-delà de ` +
+          `${FRIEND_PICKS_MAX} sont ignorées.`,
+      },
     };
   }
   if (!(await authenticateForRead(db, uuid, authCode))) {

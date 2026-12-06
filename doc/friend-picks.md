@@ -67,7 +67,10 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
 ```
 
 - `friends` : les amis tirés par le client (le même peut apparaître plusieurs fois : deux lignes
-  peuvent venir du même joueur, jamais du même pack). Dix au maximum, comme les lignes du plateau.
+  peuvent venir du même joueur, jamais du même pack). Dix au maximum, comme les lignes du plateau :
+  une liste plus longue est **tronquée** à dix entrées, jamais refusée (perdre les packs pour un
+  client trop généreux serait le mauvais échange). Seule une valeur qui n'est pas une liste donne
+  un 400.
 - `seen` : les identifiants `<uuid>|<code>` des packs déjà reçus pendant les cinq derniers jours.
 - `preferred_set` (facultatif) : l'extension choisie par le joueur dans Paramètres › Jeu. Ce n'est
   pas un filtre : pour chaque ami, le tirage se fait parmi ses packs frais **de cette extension**
