@@ -9,7 +9,9 @@
  *
  * The tests drive the real recap route handler with a small D1 stand-in. They cover the two cases that
  * change data - the FIRST share of a year (create) and a later one (update) - plus authentication,
- * size limit, CORS and malformed input. No network and no real database are involved.
+ * size limit, CORS and malformed input. They also pin the booster offset of the launch year: the
+ * community read adds the packs opened before the database, while the stored row keeps the total
+ * the dated tables really recorded. No network and no real database are involved.
  *
  * Run with `npm test`.
  */
@@ -22,6 +24,7 @@ const OWNER = "6f9619ff-8b86-4d11-b42d-00cf4fc964ff";
 const OTHER = "211d06bb-6cb7-492a-9d55-10a3d58d2885";
 const AUTH_CODE = "AUTH123456789012";
 const OTHER_AUTH = "OTHER12345678901";
+const ADMIN_KEY = "test-admin-key";
 
 /**
  * D1 stand-in holding the two tables these routes use.
@@ -29,12 +32,13 @@ const OTHER_AUTH = "OTHER12345678901";
  * Only the statements the recap service prepares are interpreted; anything else answers an empty
  * result so an accidental query is visible without crashing the whole suite.
  *
- * @returns {{db: object, users: Map<string, string>, recaps: Map<string, object>}} The fake and its
- *   inspectable rows.
+ * @returns {{db: object, users: Map<string, string>, recaps: Map<string, object>,
+ *   community: Map<number, object>}} The fake and its inspectable rows.
  */
 function recapDb() {
   const users = new Map();
   const recaps = new Map();
+  const community = new Map();
   const keyOf = (year, uuid) => `${year}:${uuid}`;
 
   const db = {
@@ -49,6 +53,10 @@ function recapDb() {
               }
               if (/SELECT year, uuid, generated_at, payload FROM yearlyrecap_user/.test(sql)) {
                 const row = recaps.get(keyOf(values[0], values[1]));
+                return row ? { ...row } : null;
+              }
+              if (/SELECT year, period_from, period_to, generated_at, payload FROM yearlyrecap WHERE year = \?/.test(sql)) {
+                const row = community.get(values[0]);
                 return row ? { ...row } : null;
               }
               if (/SELECT year FROM yearlyrecap_user WHERE uuid = \?/.test(sql)) {
@@ -79,6 +87,17 @@ function recapDb() {
                 if (!users.has(uuid)) users.set(uuid, authCode);
                 return { success: true, meta: { changes: 1 } };
               }
+              if (/INSERT INTO yearlyrecap \(/.test(sql)) {
+                const [year, periodFrom, periodTo, generatedAt, payload] = values;
+                community.set(year, {
+                  year,
+                  period_from: periodFrom,
+                  period_to: periodTo,
+                  generated_at: generatedAt,
+                  payload,
+                });
+                return { success: true, meta: { changes: 1 } };
+              }
               if (/INSERT INTO yearlyrecap_user/.test(sql)) {
                 const [year, uuid, generatedAt, payload] = values;
                 recaps.set(keyOf(year, uuid), {
@@ -97,7 +116,7 @@ function recapDb() {
     },
   };
 
-  return { db, users, recaps };
+  return { db, users, recaps, community };
 }
 
 /**
@@ -105,18 +124,18 @@ function recapDb() {
  *
  * @param {object} db - D1 stand-in.
  * @param {string} path - Path and query string, beginning with `/`.
- * @param {object} [options] - Method and body.
+ * @param {object} [options] - Method, body, extra headers and administration key.
  * @returns {Promise<{status: number, headers: Headers, body: object}>} The decoded answer.
  */
-async function call(db, path, { method = "GET", body = null } = {}) {
+async function call(db, path, { method = "GET", body = null, headers = {}, adminKey } = {}) {
   const request = new Request(`https://worker.test${path}`, {
     method,
-    headers: body === null ? undefined : { "Content-Type": "application/json" },
+    headers: body === null ? headers : { "Content-Type": "application/json", ...headers },
     body: body === null || method === "GET" ? undefined : JSON.stringify(body),
   });
   const response = await handleYearlyRecapRequest(
     request,
-    { db, adminKey: undefined },
+    { db, adminKey },
     new URL(request.url).pathname
   );
   assert.ok(response, `expected a yearly recap answer for ${path}`);
@@ -341,4 +360,77 @@ test("an oversized document from a wrong code is still refused as unauthenticate
 
   assert.equal(result.status, 403);
   assert.equal(recaps.size, 0);
+});
+
+/**
+ * Builds one stored community document.
+ *
+ * @param {number} year - Recap year.
+ * @param {object} [boosters] - Booster block, already recorded by the worker.
+ * @returns {string} The JSON payload of `yearlyrecap`.
+ */
+function communityPayload(year, boosters = { total: 10, bySet: { A1: 6, A2: 4 } }) {
+  return JSON.stringify({
+    year,
+    period: { from: `${year}-01-01`, to: `${year}-12-06` },
+    generatedAt: "2026-12-06T00:00:00.000Z",
+    users: { total: 10, new: 2 },
+    trades: { total: 3, byRarity: { "2": 3 } },
+    likes: { sent: 5 },
+    boosters,
+    friendPicks: { total: 1, byRarity: { "3": 1 } },
+  });
+}
+
+test("the community read adds the packs opened before the database to the launch year", async () => {
+  const { db, community } = recapDb();
+  for (const year of [2026, 2027]) {
+    community.set(year, {
+      year,
+      period_from: `${year}-01-01`,
+      period_to: `${year}-12-06`,
+      generated_at: "2026-12-06T00:00:00.000Z",
+      payload: communityPayload(year),
+    });
+  }
+
+  const launch = await call(db, "/yearlyrecap?year=2026");
+  assert.equal(launch.status, 200);
+  assert.deepEqual(launch.body.recap.boosters, { total: 1133, bySet: { A1: 1129, A2: 4 } });
+  assert.deepEqual(launch.body.recap.likes, { sent: 5 }, "the other totals stay untouched");
+
+  // The offset belongs to the launch year only.
+  const later = await call(db, "/yearlyrecap?year=2027");
+  assert.equal(later.status, 200);
+  assert.deepEqual(later.body.recap.boosters, { total: 10, bySet: { A1: 6, A2: 4 } });
+
+  assert.equal((await call(db, "/yearlyrecap?year=2028")).status, 404);
+});
+
+test("the admin computation answers the offset but stores the recorded totals", async () => {
+  const { db, community } = recapDb();
+
+  const unconfigured = await call(db, "/admin/yearlyrecap?year=2026", { method: "POST" });
+  assert.equal(unconfigured.status, 503);
+
+  const denied = await call(db, "/admin/yearlyrecap?year=2026", {
+    method: "POST",
+    headers: { "x-admin-key": "wrong" },
+    adminKey: ADMIN_KEY,
+  });
+  assert.equal(denied.status, 403);
+
+  const computed = await call(db, "/admin/yearlyrecap?year=2026", {
+    method: "POST",
+    headers: { "x-admin-key": ADMIN_KEY },
+    adminKey: ADMIN_KEY,
+  });
+  assert.equal(computed.status, 200, JSON.stringify(computed.body));
+  assert.deepEqual(computed.body.recap.boosters, { total: 1123, bySet: { A1: 1123 } });
+
+  // The fake database dates nothing, so the stored document is the blank computation: the debt
+  // lives in the JSON, not in `yearlyrecap.payload`, which keeps a recompute free of double counts.
+  const stored = JSON.parse(community.get(2026).payload);
+  assert.equal(stored.boosters.total, 0);
+  assert.deepEqual(stored.boosters.bySet, {});
 });

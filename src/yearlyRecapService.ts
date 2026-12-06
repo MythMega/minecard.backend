@@ -27,11 +27,19 @@
  *   The blocked-mined total has no dated server-side row (`cards.block_mined` is a lifetime
  *   counter), so it is deliberately left out instead of printing a misleading lifetime number.
  *
+ * OFFSETS
+ *   `booster_openings` only exists since the database was introduced: the packs opened before it
+ *   are missing from every total. `yearlyRecapOffsets.json` carries that debt per recap year and
+ *   per extension (the launch year 2026 has A1: 1123, A2: 0), and it is added when a document is
+ *   served. The stored payload stays the exact result of the dated tables, so fixing an offset
+ *   needs no recomputation and the admin recompute never counts the debt twice.
+ *
  * Reference: `sql/schema/14-yearly-recap.sql` and `docs/yearly-recap.md` of the game repository.
  */
 
 import { checkAdminKey } from "./adminService.ts";
 import { authenticateForWrite, isWellFormedAuth, UUID_PATTERN } from "./authService.ts";
+import recapOffsets from "./yearlyRecapOffsets.json" with { type: "json" };
 
 /** Smallest year accepted, matching the first recap of the game. */
 const MIN_YEAR = 2026;
@@ -69,6 +77,14 @@ export interface YearlyRecapPayload {
   boosters: { total: number; bySet: Record<string, number> };
   friendPicks: { total: number; byRarity: Record<string, number> };
 }
+
+/** Extra booster openings of one year, keyed by extension. */
+interface RecapOffset {
+  boostersBySet?: Record<string, number>;
+}
+
+/** Offsets per recap year (`"2026"`), read from `yearlyRecapOffsets.json`. */
+const BOOSTER_OFFSETS: Record<string, RecapOffset> = recapOffsets;
 
 /** Options of the recap routes. */
 export interface YearlyRecapContext {
@@ -226,6 +242,37 @@ function sumGroups(map: Record<string, number>): number {
 }
 
 /**
+ * Adds the booster openings that predate the database to one document.
+ *
+ * The offset is applied when the document is served, never when it is stored: `yearlyrecap.payload`
+ * keeps the exact result of the dated tables, and correcting an offset in the JSON is enough for
+ * every later read - no recomputation, and no risk of counting the debt twice.
+ *
+ * @param {YearlyRecapPayload} recap - Stored or freshly computed document.
+ * @returns {YearlyRecapPayload} A copy with the offsets added to `boosters.bySet` and
+ *   `boosters.total` summed again, or the document itself when its year has no offset.
+ */
+export function applyRecapOffsets(recap: YearlyRecapPayload): YearlyRecapPayload {
+  const offsets = BOOSTER_OFFSETS?.[String(recap?.year)]?.boostersBySet;
+  if (!offsets || typeof offsets !== "object") return recap;
+
+  const recorded = recap.boosters && typeof recap.boosters === "object" ? recap.boosters : null;
+  const bySet =
+    recorded?.bySet && typeof recorded.bySet === "object" ? { ...recorded.bySet } : {};
+  let changed = false;
+
+  Object.entries(offsets).forEach(([setId, value]) => {
+    const extra = Math.max(0, Math.trunc(Number(value) || 0));
+    if (setId.trim() === "" || extra <= 0) return;
+    bySet[setId] = Math.max(0, Math.trunc(Number(bySet[setId]) || 0)) + extra;
+    changed = true;
+  });
+  if (!changed) return recap;
+
+  return { ...recap, boosters: { total: sumGroups(bySet), bySet } };
+}
+
+/**
  * Computes the community recap of one period.
  *
  * @param {D1Database} db - D1 binding.
@@ -362,7 +409,11 @@ async function readRecap(request: Request, db: D1Database): Promise<Response> {
   }
 
   try {
-    return jsonResponse({ recap: JSON.parse(row.payload) }, 200, PUBLIC_HEADERS);
+    return jsonResponse(
+      { recap: applyRecapOffsets(JSON.parse(row.payload) as YearlyRecapPayload) },
+      200,
+      PUBLIC_HEADERS
+    );
   } catch (error) {
     console.error("Yearly recap payload is not valid JSON:", error);
     return jsonResponse({ error: "Récapitulatif illisible." }, 500, PUBLIC_HEADERS);
@@ -401,11 +452,14 @@ async function writeRecap(request: Request, context: YearlyRecapContext): Promis
   try {
     const recap = await computeYearlyRecap(context.db, year, period);
     await storeRecap(context.db, recap);
+    // The stored row keeps the recorded total; the answer is what the page will read.
+    const published = applyRecapOffsets(recap);
     console.log(
-      `Yearly recap ${year}: ${recap.users.total} users, ${recap.trades.total} trades, ` +
-        `${recap.boosters.total} boosters, ${recap.friendPicks.total} friend picks.`
+      `Yearly recap ${year}: ${published.users.total} users, ${published.trades.total} trades, ` +
+        `${published.boosters.total} boosters (${recap.boosters.total} recorded), ` +
+        `${published.friendPicks.total} friend picks.`
     );
-    return jsonResponse({ recap }, 200);
+    return jsonResponse({ recap: published }, 200);
   } catch (error) {
     console.error("Yearly recap computation failed:", error);
     return jsonResponse({ error: "Le calcul du récapitulatif a échoué." }, 500);
