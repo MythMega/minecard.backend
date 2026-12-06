@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "npx wrangler dev",
     "deploy": "npx wrangler deploy",
-    "test": "node --experimental-strip-types --test test/account.test.js test/favorites.test.js test/wishlist.test.js test/trades.test.js test/time.test.js test/friendpicks.test.js",
+    "test": "node --experimental-strip-types --test test/account.test.js test/favorites.test.js test/wishlist.test.js test/trades.test.js test/time.test.js test/friendpicks.test.js test/yearlyrecap.test.js",
     "test:live": "node test/live/worker.live.mjs",
     "test:live:picks": "node test/live/friendpicks.live.mjs",
     "db:init": "npx wrangler d1 execute minecard-db --file=./schema.sql --remote",

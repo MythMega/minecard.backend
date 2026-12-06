@@ -30,8 +30,8 @@
  * Reference: `sql/schema/14-yearly-recap.sql` and `docs/yearly-recap.md` of the game repository.
  */
 
-import { checkAdminKey } from "./adminService";
-import { authenticateForWrite, isWellFormedAuth, UUID_PATTERN } from "./authService";
+import { checkAdminKey } from "./adminService.ts";
+import { authenticateForWrite, isWellFormedAuth, UUID_PATTERN } from "./authService.ts";
 
 /** Smallest year accepted, matching the first recap of the game. */
 const MIN_YEAR = 2026;
@@ -565,7 +565,9 @@ async function writeSharedRecap(request: Request, db: D1Database): Promise<Respo
   const generatedAt = new Date().toISOString();
   let payload: string;
   try {
-    payload = JSON.stringify({ version: 1, ...stats, year, generatedAt });
+    // The server owns the envelope: a client cannot label its document with another format
+    // version or another year. Only the displayed statistics come from the body.
+    payload = JSON.stringify({ ...stats, version: 1, year, generatedAt });
   } catch (error) {
     console.error("Shared yearly recap payload cannot be serialized:", error);
     return jsonResponse({ error: "Le récapitulatif n'est pas sérialisable." }, 400, PUBLIC_HEADERS);
