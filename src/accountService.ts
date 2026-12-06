@@ -183,6 +183,9 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
     db.prepare("DELETE FROM wishlist WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM saves WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM booster_openings WHERE uuid = ?").bind(uuid),
+    // A public share points at this account: remove it with the account so the link stops
+    // resolving instead of showing a profile that no longer exists.
+    db.prepare("DELETE FROM yearlyrecap_user WHERE uuid = ?").bind(uuid),
     // The cards taken from (and by) this account: nobody is left to notify, and the
     // friendship it paid belongs to a save that is going away.
     db

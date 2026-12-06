@@ -31,6 +31,7 @@
  */
 
 import { checkAdminKey } from "./adminService";
+import { authenticateForWrite, isWellFormedAuth, UUID_PATTERN } from "./authService";
 
 /** Smallest year accepted, matching the first recap of the game. */
 const MIN_YEAR = 2026;
@@ -47,8 +48,8 @@ const DEFAULT_END_MONTH_DAY = "12-06";
 /** CORS headers of the public read. The admin write is called from a terminal. */
 const PUBLIC_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Minecard-Env",
 };
 
 /** One period, both days `YYYY-MM-DD`, the end exclusive. */
@@ -74,6 +75,45 @@ export interface YearlyRecapContext {
   db: D1Database;
   /** Value of the `adminkey` secret; undefined when it was never configured. */
   adminKey: string | undefined;
+}
+
+/** Largest public personal document accepted by the share route, in bytes. */
+const MAX_SHARED_STATS_BYTES = 64000;
+
+/** A row of `yearlyrecap_user`. */
+interface SharedRecapRow {
+  year: number;
+  uuid: string;
+  generated_at: string;
+  payload: string;
+}
+
+interface SharedYearRow {
+  year: number;
+}
+
+/**
+ * A shared personal recap. The shape is deliberately open: the page sends everything it shows,
+ * so adding a displayed statistic does not require a worker change.
+ */
+export interface SharedRecapStats {
+  version?: number;
+  year?: number;
+  generatedAt?: string;
+  period?: RecapPeriod;
+  profile?: {
+    name?: string;
+    title?: string;
+    titleText?: string;
+    icon?: string;
+    photo?: string;
+    level?: number;
+    progress?: number;
+  };
+  counters?: Record<string, unknown>;
+  friends?: Array<{ uuid?: string; name?: string; avatar?: string; xp?: number }>;
+  stars?: number;
+  [key: string]: unknown;
 }
 
 /** A row of `yearlyrecap`. */
@@ -373,6 +413,186 @@ async function writeRecap(request: Request, context: YearlyRecapContext): Promis
 }
 
 /**
+ * Reads a trimmed string field out of a parsed JSON body.
+ *
+ * @param {Record<string, unknown>} body - Parsed body.
+ * @param {string} field - Field name.
+ * @returns {string} The value, or an empty string.
+ */
+function readString(body: Record<string, unknown>, field: string): string {
+  const value = body[field];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/**
+ * Reads a UUID from a query parameter or a body field.
+ *
+ * @param {unknown} value - Raw value.
+ * @returns {string} The normalized UUID, or an empty string.
+ */
+function readUuid(value: unknown): string {
+  const text = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return UUID_PATTERN.test(text) ? text : "";
+}
+
+/**
+ * `GET /yearlyrecap/user?uuid=…&year=…` - one shared personal recap.
+ *
+ * Without `year`, the route answers the years the player already shared, which fills the year
+ * picker of a visitor. The row is public: the UUID is the share identifier, not an authentication
+ * secret, and it never exposes `auth_code`.
+ *
+ * @param {Request} request - Incoming request.
+ * @param {D1Database} db - D1 binding.
+ * @returns {Promise<Response>} The shared document, the year list, or an error.
+ */
+async function readSharedRecap(request: Request, db: D1Database): Promise<Response> {
+  if (request.method !== "GET") {
+    return jsonResponse({ error: "Méthode non autorisée." }, 405, PUBLIC_HEADERS);
+  }
+  const url = new URL(request.url);
+  const uuid = readUuid(url.searchParams.get("uuid"));
+  if (uuid === "") {
+    return jsonResponse({ error: "Paramètre 'uuid' invalide." }, 400, PUBLIC_HEADERS);
+  }
+
+  const rawYear = url.searchParams.get("year") ?? url.searchParams.get("yeah");
+  if (rawYear === null || rawYear === "") {
+    try {
+      const rows = await db
+        .prepare("SELECT year FROM yearlyrecap_user WHERE uuid = ? ORDER BY year ASC")
+        .bind(uuid)
+        .all<SharedYearRow>();
+      const years = (rows.results ?? [])
+        .map((row) => Math.max(0, Math.trunc(Number(row.year) || 0)))
+        .filter((year) => year > 0);
+      return jsonResponse({ uuid, years }, 200, PUBLIC_HEADERS);
+    } catch (error) {
+      console.error("Shared yearly recap years read failed:", error);
+      return jsonResponse({ error: "La table 'yearlyrecap_user' est introuvable." }, 500, PUBLIC_HEADERS);
+    }
+  }
+
+  const year = readYear(rawYear);
+  if (year === null) {
+    return jsonResponse({ error: "Paramètre 'year' invalide." }, 400, PUBLIC_HEADERS);
+  }
+
+  let row: SharedRecapRow | null;
+  try {
+    row = await db
+      .prepare("SELECT year, uuid, generated_at, payload FROM yearlyrecap_user WHERE year = ? AND uuid = ?")
+      .bind(year, uuid)
+      .first<SharedRecapRow>();
+  } catch (error) {
+    console.error("Shared yearly recap read failed:", error);
+    return jsonResponse({ error: "La table 'yearlyrecap_user' est introuvable." }, 500, PUBLIC_HEADERS);
+  }
+
+  if (!row) {
+    return jsonResponse({ error: "Récapitulatif partagé introuvable.", year }, 404, PUBLIC_HEADERS);
+  }
+
+  try {
+    return jsonResponse(
+      {
+        year: row.year,
+        uuid: row.uuid,
+        generatedAt: row.generated_at,
+        stats: JSON.parse(row.payload),
+      },
+      200,
+      PUBLIC_HEADERS
+    );
+  } catch (error) {
+    console.error("Shared yearly recap payload is not valid JSON:", error);
+    return jsonResponse({ error: "Récapitulatif partagé illisible." }, 500, PUBLIC_HEADERS);
+  }
+}
+
+/**
+ * `POST /yearlyrecap/share` - publishes the personal recap of one year.
+ *
+ * The body carries the same `uuid`/`auth_code` pair as the other private writes, plus a `stats`
+ * document built by the page. The server overwrites `year` and `generatedAt`, caps the document
+ * size, and upserts one row per (year, uuid).
+ *
+ * @param {Request} request - Incoming request.
+ * @param {D1Database} db - D1 binding.
+ * @returns {Promise<Response>} The stored share, or a refusal.
+ */
+async function writeSharedRecap(request: Request, db: D1Database): Promise<Response> {
+  if (request.method !== "POST") {
+    return jsonResponse({ error: "Méthode non autorisée." }, 405, PUBLIC_HEADERS);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = await request.json();
+  } catch {
+    return jsonResponse({ error: "JSON invalide." }, 400, PUBLIC_HEADERS);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return jsonResponse({ error: "Corps de requête invalide." }, 400, PUBLIC_HEADERS);
+  }
+
+  const body = parsed as Record<string, unknown>;
+  const uuid = readUuid(body.uuid);
+  const authCode = readString(body, "auth_code").toUpperCase();
+  if (!isWellFormedAuth(uuid, authCode)) {
+    return jsonResponse({ error: "Le champ 'uuid' ou 'auth_code' est invalide." }, 400, PUBLIC_HEADERS);
+  }
+
+  const year = readYear(String(body.year ?? ""));
+  if (year === null) {
+    return jsonResponse({ error: "Paramètre 'year' invalide." }, 400, PUBLIC_HEADERS);
+  }
+
+  const stats = body.stats;
+  if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
+    return jsonResponse({ error: "Le champ 'stats' est requis." }, 400, PUBLIC_HEADERS);
+  }
+
+  try {
+    if (!(await authenticateForWrite(db, uuid, authCode))) {
+      return jsonResponse({ error: "Code d'authentification invalide." }, 403, PUBLIC_HEADERS);
+    }
+  } catch (error) {
+    console.error("Shared yearly recap authentication failed:", error);
+    return jsonResponse({ error: "L'authentification a échoué." }, 500, PUBLIC_HEADERS);
+  }
+
+  const generatedAt = new Date().toISOString();
+  let payload: string;
+  try {
+    payload = JSON.stringify({ version: 1, ...stats, year, generatedAt });
+  } catch (error) {
+    console.error("Shared yearly recap payload cannot be serialized:", error);
+    return jsonResponse({ error: "Le récapitulatif n'est pas sérialisable." }, 400, PUBLIC_HEADERS);
+  }
+  if (new TextEncoder().encode(payload).length > MAX_SHARED_STATS_BYTES) {
+    return jsonResponse({ error: "Le récapitulatif est trop volumineux." }, 413, PUBLIC_HEADERS);
+  }
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO yearlyrecap_user (year, uuid, generated_at, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(year, uuid) DO UPDATE SET
+           generated_at = excluded.generated_at,
+           payload = excluded.payload`
+      )
+      .bind(year, uuid, generatedAt, payload)
+      .run();
+    return jsonResponse({ ok: true, year, uuid, generatedAt }, 200, PUBLIC_HEADERS);
+  } catch (error) {
+    console.error("Shared yearly recap write failed:", error);
+    return jsonResponse({ error: "Le partage n'a pas pu être enregistré." }, 500, PUBLIC_HEADERS);
+  }
+}
+
+/**
  * Answers the yearly recap routes.
  *
  * @param {Request} request - Incoming request.
@@ -385,6 +605,12 @@ export async function handleYearlyRecapRequest(
   context: YearlyRecapContext,
   path: string
 ): Promise<Response | null> {
+  if (path === "/yearlyrecap/share") {
+    return writeSharedRecap(request, context.db);
+  }
+  if (path === "/yearlyrecap/user") {
+    return readSharedRecap(request, context.db);
+  }
   if (path === "/yearlyrecap") {
     return readRecap(request, context.db);
   }

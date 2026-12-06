@@ -183,8 +183,8 @@ test("a valid deletion runs one batch and reports the cancelled trades", async (
     reassigned_to: DELETED_USER_UUID,
   });
   assert.equal(batches.length, 1);
-  // 17 since `booster_picks` joined the tables erased with the account (as picker and as owner).
-  assert.equal(batches[0].length, 17);
+  // 18 since `booster_picks` and the public `yearlyrecap_user` shares joined the erased tables.
+  assert.equal(batches[0].length, 18);
 });
 
 test("the batch keeps the history of other players and erases only this account", async () => {
@@ -235,7 +235,7 @@ test("the batch keeps the history of other players and erases only this account"
   assert.deepEqual(ownLikes.values, [OWNER]);
 
   // 7. Every row that belongs to this account alone is deleted, and the account with them.
-  for (const table of ["cards", "favorite", "wishlist", "saves", "users"]) {
+  for (const table of ["cards", "favorite", "wishlist", "saves", "yearlyrecap_user", "users"]) {
     const statement = findStatement(
       statements,
       new RegExp(`^DELETE FROM ${table} WHERE uuid = \\?$`)

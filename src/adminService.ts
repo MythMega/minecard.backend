@@ -53,6 +53,8 @@ export const BACKUP_VERSION = 1;
  */
 const BACKUP_TABLES = [
   "users",
+  "yearlyrecap",
+  "yearlyrecap_user",
   "likes",
   "cards",
   "trades",
@@ -70,6 +72,8 @@ const BACKUP_TABLES = [
  * lose the data the operator still wants back. Such a dump empties them, like any restore.
  */
 const OPTIONAL_BACKUP_TABLES: ReadonlySet<string> = new Set([
+  "yearlyrecap",
+  "yearlyrecap_user",
   "favorite",
   "wishlist",
   "likes",
