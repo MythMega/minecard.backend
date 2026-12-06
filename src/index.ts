@@ -12,6 +12,7 @@ import { handleSaveRequest } from "./saveService";
 import { handlePickRequest } from "./pickService";
 import { handleTimeRequest } from "./timeService";
 import { handleTradeRequest } from "./tradeService";
+import { handleYearlyRecapRequest } from "./yearlyRecapService";
 import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService";
 
 export interface Env {
@@ -233,6 +234,18 @@ export default {
     }
 
     try {
+      // Yearly recap: the public read (`/yearlyrecap`) and the admin computation
+      // (`/admin/yearlyrecap`). It is answered here, BEFORE the `/admin` subtree, so its own admin
+      // route is not swallowed by the backup/restore handler.
+      const recapResponse = await handleYearlyRecapRequest(
+        request,
+        { db, adminKey: env.adminkey },
+        path
+      );
+      if (recapResponse) {
+        return recapResponse;
+      }
+
       // Administration owns `/admin` (`/admin/backup`, `/admin/restore`): it answers a
       // ready Response, or null for any other path.
       const adminResponse = await handleAdminRequest(

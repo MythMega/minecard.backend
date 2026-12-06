@@ -153,7 +153,7 @@ function jsonResponse(data: unknown, status: number): Response {
  * @param {string|undefined} adminKey - Configured key.
  * @returns {Response|null} The refusal, or null when the caller may continue.
  */
-function checkAdminKey(request: Request, adminKey: string | undefined): Response | null {
+export function checkAdminKey(request: Request, adminKey: string | undefined): Response | null {
   if (typeof adminKey !== "string" || adminKey === "") {
     return jsonResponse(
       { error: "L'API d'administration n'est pas configurée (variable 'adminkey' absente)." },
