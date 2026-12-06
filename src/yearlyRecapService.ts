@@ -30,9 +30,9 @@
  * OFFSETS
  *   `booster_openings` only exists since the database was introduced: the packs opened before it
  *   are missing from every total. `yearlyRecapOffsets.json` carries that debt per recap year and
- *   per extension (the launch year 2026 has A1: 1123, A2: 0), and it is added when a document is
- *   served. The stored payload stays the exact result of the dated tables, so fixing an offset
- *   needs no recomputation and the admin recompute never counts the debt twice.
+ *   per extension (the launch year 2026 has A1: 1123, A2: 0), and it is added by the ADMIN
+ *   computation only - the `POST /admin/yearlyrecap` that `tools/yearly_recap.bat` sends. The
+ *   published row therefore already contains it, and the public `GET` serves the row untouched.
  *
  * Reference: `sql/schema/14-yearly-recap.sql` and `docs/yearly-recap.md` of the game repository.
  */
@@ -244,9 +244,10 @@ function sumGroups(map: Record<string, number>): number {
 /**
  * Adds the booster openings that predate the database to one document.
  *
- * The offset is applied when the document is served, never when it is stored: `yearlyrecap.payload`
- * keeps the exact result of the dated tables, and correcting an offset in the JSON is enough for
- * every later read - no recomputation, and no risk of counting the debt twice.
+ * It is added by the admin computation, before the row is stored: `yearlyrecap.payload` is the
+ * community total the page reads, and a public `GET` returns it as is. Publishing a year
+ * (`tools/yearly_recap.bat`) is therefore the only moment the debt is added - never twice, and
+ * never on a read.
  *
  * @param {YearlyRecapPayload} recap - Stored or freshly computed document.
  * @returns {YearlyRecapPayload} A copy with the offsets added to `boosters.bySet` and
@@ -409,11 +410,7 @@ async function readRecap(request: Request, db: D1Database): Promise<Response> {
   }
 
   try {
-    return jsonResponse(
-      { recap: applyRecapOffsets(JSON.parse(row.payload) as YearlyRecapPayload) },
-      200,
-      PUBLIC_HEADERS
-    );
+    return jsonResponse({ recap: JSON.parse(row.payload) }, 200, PUBLIC_HEADERS);
   } catch (error) {
     console.error("Yearly recap payload is not valid JSON:", error);
     return jsonResponse({ error: "Récapitulatif illisible." }, 500, PUBLIC_HEADERS);
@@ -450,16 +447,17 @@ async function writeRecap(request: Request, context: YearlyRecapContext): Promis
   }
 
   try {
-    const recap = await computeYearlyRecap(context.db, year, period);
+    const computed = await computeYearlyRecap(context.db, year, period);
+    // The offset belongs to the publication, not to the read: the admin route stores the total the
+    // page must show, and `GET` never adds anything to it.
+    const recap = applyRecapOffsets(computed);
     await storeRecap(context.db, recap);
-    // The stored row keeps the recorded total; the answer is what the page will read.
-    const published = applyRecapOffsets(recap);
     console.log(
-      `Yearly recap ${year}: ${published.users.total} users, ${published.trades.total} trades, ` +
-        `${published.boosters.total} boosters (${recap.boosters.total} recorded), ` +
-        `${published.friendPicks.total} friend picks.`
+      `Yearly recap ${year}: ${recap.users.total} users, ${recap.trades.total} trades, ` +
+        `${recap.boosters.total} boosters (${computed.boosters.total} recorded), ` +
+        `${recap.friendPicks.total} friend picks.`
     );
-    return jsonResponse({ recap: published }, 200);
+    return jsonResponse({ recap }, 200);
   } catch (error) {
     console.error("Yearly recap computation failed:", error);
     return jsonResponse({ error: "Le calcul du récapitulatif a échoué." }, 500);

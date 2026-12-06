@@ -10,8 +10,9 @@
  * The tests drive the real recap route handler with a small D1 stand-in. They cover the two cases that
  * change data - the FIRST share of a year (create) and a later one (update) - plus authentication,
  * size limit, CORS and malformed input. They also pin the booster offset of the launch year: the
- * community read adds the packs opened before the database, while the stored row keeps the total
- * the dated tables really recorded. No network and no real database are involved.
+ * admin publication (the route `tools/yearly_recap.bat` sends) adds the packs opened before the
+ * database, and the public read returns the stored total without adding it again. No network and
+ * no real database are involved.
  *
  * Run with `npm test`.
  */
@@ -382,32 +383,27 @@ function communityPayload(year, boosters = { total: 10, bySet: { A1: 6, A2: 4 } 
   });
 }
 
-test("the community read adds the packs opened before the database to the launch year", async () => {
+test("the community read serves the stored document untouched", async () => {
   const { db, community } = recapDb();
-  for (const year of [2026, 2027]) {
-    community.set(year, {
-      year,
-      period_from: `${year}-01-01`,
-      period_to: `${year}-12-06`,
-      generated_at: "2026-12-06T00:00:00.000Z",
-      payload: communityPayload(year),
-    });
-  }
+  community.set(2026, {
+    year: 2026,
+    period_from: "2026-01-01",
+    period_to: "2026-12-06",
+    generated_at: "2026-12-06T00:00:00.000Z",
+    payload: communityPayload(2026),
+  });
 
+  // The offset belongs to the admin publication, never to a read: the document comes back exactly
+  // as `yearlyrecap` stored it, even for the launch year.
   const launch = await call(db, "/yearlyrecap?year=2026");
   assert.equal(launch.status, 200);
-  assert.deepEqual(launch.body.recap.boosters, { total: 1133, bySet: { A1: 1129, A2: 4 } });
+  assert.deepEqual(launch.body.recap.boosters, { total: 10, bySet: { A1: 6, A2: 4 } });
   assert.deepEqual(launch.body.recap.likes, { sent: 5 }, "the other totals stay untouched");
-
-  // The offset belongs to the launch year only.
-  const later = await call(db, "/yearlyrecap?year=2027");
-  assert.equal(later.status, 200);
-  assert.deepEqual(later.body.recap.boosters, { total: 10, bySet: { A1: 6, A2: 4 } });
 
   assert.equal((await call(db, "/yearlyrecap?year=2028")).status, 404);
 });
 
-test("the admin computation answers the offset but stores the recorded totals", async () => {
+test("the admin publication stores the offset and the read never adds it again", async () => {
   const { db, community } = recapDb();
 
   const unconfigured = await call(db, "/admin/yearlyrecap?year=2026", { method: "POST" });
@@ -426,11 +422,14 @@ test("the admin computation answers the offset but stores the recorded totals", 
     adminKey: ADMIN_KEY,
   });
   assert.equal(computed.status, 200, JSON.stringify(computed.body));
+  // The fake database dates nothing, so the answer is only the offset. A2 is 0: no key is created.
   assert.deepEqual(computed.body.recap.boosters, { total: 1123, bySet: { A1: 1123 } });
 
-  // The fake database dates nothing, so the stored document is the blank computation: the debt
-  // lives in the JSON, not in `yearlyrecap.payload`, which keeps a recompute free of double counts.
+  // The offset is stored WITH the publication, and a later read adds nothing on top of it.
   const stored = JSON.parse(community.get(2026).payload);
-  assert.equal(stored.boosters.total, 0);
-  assert.deepEqual(stored.boosters.bySet, {});
+  assert.equal(stored.boosters.total, 1123);
+  assert.deepEqual(stored.boosters.bySet, { A1: 1123 });
+
+  const read = await call(db, "/yearlyrecap?year=2026");
+  assert.deepEqual(read.body.recap.boosters, { total: 1123, bySet: { A1: 1123 } });
 });
