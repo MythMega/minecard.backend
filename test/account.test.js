@@ -183,8 +183,9 @@ test("a valid deletion runs one batch and reports the cancelled trades", async (
     reassigned_to: DELETED_USER_UUID,
   });
   assert.equal(batches.length, 1);
-  // 18 since `booster_picks` and the public `yearlyrecap_user` shares joined the erased tables.
-  assert.equal(batches[0].length, 18);
+  // 19 since `booster_picks`, the public `yearlyrecap_user` shares and the `userreport` rows joined
+  // the erased tables.
+  assert.equal(batches[0].length, 19);
 });
 
 test("the batch keeps the history of other players and erases only this account", async () => {

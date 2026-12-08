@@ -1,9 +1,17 @@
 /**
  * Yearly recap ("Block Recap") - the community tab of `blockyrecap.html`.
  *
- * Two routes:
- *   GET  /yearlyrecap?year=YYYY          PUBLIC, CORS enabled: the stored row.
- *   POST /admin/yearlyrecap?year=YYYY    ADMIN (x-admin-key): recompute and store it.
+ * Routes:
+ *   GET  /yearlyrecap?year=YYYY                 PUBLIC, CORS enabled: the stored row.
+ *   POST /admin/yearlyrecap?year=YYYY           ADMIN (x-admin-key): recompute and store it.
+ *   GET  /yearlyrecap/user?uuid=…[&year=YYYY]   PUBLIC, CORS enabled: a shared personal recap.
+ *   POST /yearlyrecap/share                     PLAYER (uuid + auth_code): publish a year.
+ *
+ * THE SEASON IS ENFORCED HERE TOO
+ *   The share route only accepts a year whose window is OPEN at the server instant (see
+ *   `RECAP_SCHEDULE`), and never a year the window has not opened yet: the page itself hides every
+ *   statistic during the preview, and a client that calls the route directly must meet the same
+ *   rule.
  *
  * WHY A TABLE
  *   The page must not aggregate production data per visit. `POST` scans the dated tables once
@@ -46,6 +54,91 @@ const MIN_YEAR = 2026;
 
 /** Largest year accepted: keeps a typo from writing an absurd row. */
 const MAX_YEAR = 9999;
+
+/**
+ * Seasonal window of a recap, mirroring `yearlyRecap` of the game's `settings/config.json`.
+ *
+ * The game decides when the PAGE shows a year (`YearlyRecapManager` in
+ * `projets/minecards/js/business/YearlyRecapManager.js`), and this copy decides when a share may be
+ * WRITTEN. Both must agree: during the preview the page shows a countdown and no statistic at all,
+ * so a client calling the route directly must not be able to publish one. Moving the window in the
+ * configuration therefore means moving it here too.
+ */
+export const RECAP_SCHEDULE = {
+  firstYear: 2026,
+  startMonth: 12,
+  startDay: 15,
+  endMonth: 12,
+  endDay: 31,
+} as const;
+
+/** One recap window, in epoch milliseconds, end inclusive. */
+export interface RecapWindow {
+  year: number;
+  start: number;
+  end: number;
+}
+
+/**
+ * Builds the window of one recap year.
+ *
+ * The end is the last millisecond of `endDay`, so the whole closing day belongs to the window. A
+ * window that closes before it opens (`12-20` to `01-05`) runs into the NEXT year, which keeps a
+ * winter window configurable without touching this file.
+ *
+ * @param {number} year - Year the window opens for.
+ * @returns {RecapWindow} The window, in epoch milliseconds.
+ */
+export function windowForRecapYear(year: number): RecapWindow {
+  const { startMonth, startDay, endMonth, endDay } = RECAP_SCHEDULE;
+  const start = Date.UTC(year, startMonth - 1, startDay);
+  let end = Date.UTC(year, endMonth - 1, endDay + 1) - 1;
+  if (end < start) {
+    end = Date.UTC(year + 1, endMonth - 1, endDay + 1) - 1;
+  }
+  return { year, start, end };
+}
+
+/**
+ * Reads the recap window open at one instant.
+ *
+ * The current and the previous calendar year are both tested, so January of a window running into
+ * the next year still belongs to the year that opened it.
+ *
+ * @param {number} nowMs - Instant to test, in epoch milliseconds.
+ * @returns {RecapWindow|null} The open window, or null outside every window.
+ */
+export function openRecapWindowAt(nowMs: number): RecapWindow | null {
+  if (!Number.isFinite(nowMs) || nowMs <= 0) return null;
+  const currentYear = new Date(nowMs).getUTCFullYear();
+  const candidates = [currentYear, currentYear - 1]
+    .filter((year) => year >= RECAP_SCHEDULE.firstYear)
+    .map((year) => windowForRecapYear(year))
+    .filter((window) => nowMs >= window.start && nowMs <= window.end);
+  candidates.sort((left, right) => right.start - left.start || right.year - left.year);
+  return candidates[0] ?? null;
+}
+
+/**
+ * Tells whether the recap of one year may be published at one instant.
+ *
+ * Same rule as `YearlyRecapManager.canShareYear()` in the game: a year older than the open one
+ * stays shareable for as long as the window is open, a future year never is, and outside every
+ * window nothing may be published at all.
+ *
+ * @param {number} year - Year whose recap would be published.
+ * @param {number} nowMs - Instant to test, in epoch milliseconds.
+ * @returns {boolean} True when the share is allowed.
+ */
+export function canShareRecapYear(year: number, nowMs: number): boolean {
+  const open = openRecapWindowAt(nowMs);
+  return Boolean(
+    open &&
+      Number.isInteger(year) &&
+      year >= RECAP_SCHEDULE.firstYear &&
+      year <= open.year
+  );
+}
 
 /** Default first day of the covered period. */
 const DEFAULT_START_MONTH_DAY = "01-01";
@@ -573,7 +666,11 @@ async function readSharedRecap(request: Request, db: D1Database): Promise<Respon
  * @param {D1Database} db - D1 binding.
  * @returns {Promise<Response>} The stored share, or a refusal.
  */
-async function writeSharedRecap(request: Request, db: D1Database): Promise<Response> {
+async function writeSharedRecap(
+  request: Request,
+  db: D1Database,
+  nowMs: number
+): Promise<Response> {
   if (request.method !== "POST") {
     return jsonResponse({ error: "Méthode non autorisée." }, 405, PUBLIC_HEADERS);
   }
@@ -614,7 +711,17 @@ async function writeSharedRecap(request: Request, db: D1Database): Promise<Respo
     return jsonResponse({ error: "L'authentification a échoué." }, 500, PUBLIC_HEADERS);
   }
 
-  const generatedAt = new Date().toISOString();
+  // Checked AFTER the authentication on purpose: an unauthenticated caller learns nothing about
+  // the season from this route.
+  if (!canShareRecapYear(year, nowMs)) {
+    return jsonResponse(
+      { error: "Le récapitulatif de cette année n'est pas ouvert." },
+      403,
+      PUBLIC_HEADERS
+    );
+  }
+
+  const generatedAt = new Date(nowMs).toISOString();
   let payload: string;
   try {
     // The server owns the envelope: a client cannot label its document with another format
@@ -657,10 +764,11 @@ async function writeSharedRecap(request: Request, db: D1Database): Promise<Respo
 export async function handleYearlyRecapRequest(
   request: Request,
   context: YearlyRecapContext,
-  path: string
+  path: string,
+  nowMs: number = Date.now()
 ): Promise<Response | null> {
   if (path === "/yearlyrecap/share") {
-    return writeSharedRecap(request, context.db);
+    return writeSharedRecap(request, context.db, nowMs);
   }
   if (path === "/yearlyrecap/user") {
     return readSharedRecap(request, context.db);

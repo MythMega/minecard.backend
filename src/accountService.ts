@@ -186,6 +186,9 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
     // A public share points at this account: remove it with the account so the link stops
     // resolving instead of showing a profile that no longer exists.
     db.prepare("DELETE FROM yearlyrecap_user WHERE uuid = ?").bind(uuid),
+    // The reports of this account: they carry its pseudo, its browser and its console, so they
+    // leave with the account like its cards and its backups.
+    db.prepare("DELETE FROM userreport WHERE uuid = ?").bind(uuid),
     // The cards taken from (and by) this account: nobody is left to notify, and the
     // friendship it paid belongs to a save that is going away.
     db

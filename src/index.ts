@@ -10,6 +10,7 @@ import { handleLikesRequest } from "./likeService";
 import { handleLookupRequest } from "./lookupService";
 import { handleSaveRequest } from "./saveService";
 import { handlePickRequest } from "./pickService";
+import { handleReportRequest } from "./reportService";
 import { handleTimeRequest } from "./timeService";
 import { handleTradeRequest } from "./tradeService";
 import { handleYearlyRecapRequest } from "./yearlyRecapService";
@@ -26,7 +27,11 @@ export interface Env {
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Minecard-Env",
+  // `x-admin-key` is allowed for the report routes only: the admin page of the game reads them
+  // from the operator's browser (`src/reportService.ts`), and a preflight that hides the header
+  // would make every call fail before the key is even read. The backup dump keeps its own
+  // no-CORS answer, so this never exposes a dump.
+  "Access-Control-Allow-Headers": "Content-Type, X-Minecard-Env, x-admin-key",
 };
 
 /** Header the tests send to use the disposable `DB_TEST` database instead of production. */
@@ -244,6 +249,18 @@ export default {
       );
       if (recapResponse) {
         return recapResponse;
+      }
+
+      // User reports own `/reports` (the game sends one) and `/admin/reports*` (the admin page
+      // lists, opens and closes them). Answered before `/admin`, like the recap, so their own
+      // administration routes are not swallowed by the backup handler.
+      const reportResponse = await handleReportRequest(
+        request,
+        { db, adminKey: env.adminkey },
+        path
+      );
+      if (reportResponse) {
+        return reportResponse;
       }
 
       // Administration owns `/admin` (`/admin/backup`, `/admin/restore`): it answers a

@@ -55,6 +55,7 @@ const BACKUP_TABLES = [
   "users",
   "yearlyrecap",
   "yearlyrecap_user",
+  "userreport",
   "likes",
   "cards",
   "trades",
@@ -74,6 +75,7 @@ const BACKUP_TABLES = [
 const OPTIONAL_BACKUP_TABLES: ReadonlySet<string> = new Set([
   "yearlyrecap",
   "yearlyrecap_user",
+  "userreport",
   "favorite",
   "wishlist",
   "likes",

@@ -19,13 +19,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { handleYearlyRecapRequest } from "../src/yearlyRecapService.ts";
+import {
+  canShareRecapYear,
+  handleYearlyRecapRequest,
+  openRecapWindowAt,
+  RECAP_SCHEDULE,
+  windowForRecapYear,
+} from "../src/yearlyRecapService.ts";
 
 const OWNER = "6f9619ff-8b86-4d11-b42d-00cf4fc964ff";
 const OTHER = "211d06bb-6cb7-492a-9d55-10a3d58d2885";
 const AUTH_CODE = "AUTH123456789012";
 const OTHER_AUTH = "OTHER12345678901";
 const ADMIN_KEY = "test-admin-key";
+
+/**
+ * An instant inside the 2026 window (December 20th), used by every share test.
+ *
+ * The share route refuses a year whose window is not open AT THE SERVER INSTANT, so the tests
+ * inject the instant instead of depending on the day they are run.
+ */
+const OPEN_WINDOW_MS = Date.UTC(2026, 11, 20, 12, 0, 0);
 
 /**
  * D1 stand-in holding the two tables these routes use.
@@ -128,7 +142,11 @@ function recapDb() {
  * @param {object} [options] - Method, body, extra headers and administration key.
  * @returns {Promise<{status: number, headers: Headers, body: object}>} The decoded answer.
  */
-async function call(db, path, { method = "GET", body = null, headers = {}, adminKey } = {}) {
+async function call(
+  db,
+  path,
+  { method = "GET", body = null, headers = {}, adminKey, nowMs = OPEN_WINDOW_MS } = {}
+) {
   const request = new Request(`https://worker.test${path}`, {
     method,
     headers: body === null ? headers : { "Content-Type": "application/json", ...headers },
@@ -137,7 +155,8 @@ async function call(db, path, { method = "GET", body = null, headers = {}, admin
   const response = await handleYearlyRecapRequest(
     request,
     { db, adminKey },
-    new URL(request.url).pathname
+    new URL(request.url).pathname,
+    nowMs
   );
   assert.ok(response, `expected a yearly recap answer for ${path}`);
   const payload = await response.json().catch(() => ({}));
@@ -290,12 +309,85 @@ test("a second share of the same year updates the row instead of accumulating on
   assert.equal(typeof second.body.generatedAt, "string");
   assert.ok(second.body.generatedAt >= firstGeneratedAt);
 
+  // Another year is another row, as long as ITS OWN window is open: publishing 2027 while only
+  // 2026 is open is refused (see the window test below).
   const third = await call(db, "/yearlyrecap/share", {
     method: "POST",
     body: shareBody({ year: 2027 }),
+    nowMs: Date.UTC(2027, 11, 20, 12, 0, 0),
   });
   assert.equal(third.status, 200);
   assert.equal(recaps.size, 2, "another year is another share");
+});
+
+test("the share is refused outside every window and for a year not opened yet", async () => {
+  const { db, users, recaps } = recapDb();
+  users.set(OWNER, AUTH_CODE);
+
+  // The preview shows a countdown and no statistic at all: a client calling the route directly
+  // must not be able to publish one before the real opening.
+  const preview = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody(),
+    nowMs: Date.UTC(2026, 11, 10, 12, 0, 0),
+  });
+  assert.equal(preview.status, 403);
+  assert.match(preview.body.error, /n'est pas ouvert/);
+  assert.equal(preview.headers.get("Access-Control-Allow-Origin"), "*");
+  assert.equal(recaps.size, 0);
+
+  // The 2026 window closed on December 31st: January belongs to the next preview.
+  const after = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody(),
+    nowMs: Date.UTC(2027, 0, 2, 12, 0, 0),
+  });
+  assert.equal(after.status, 403);
+  assert.equal(recaps.size, 0);
+
+  // A year the window has not opened cannot be published, even while an open window runs.
+  const future = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody({ year: 2027 }),
+  });
+  assert.equal(future.status, 403);
+  assert.equal(recaps.size, 0);
+
+  // The season is checked after the authentication: a wrong code learns nothing about it.
+  const anonymous = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody({ auth_code: "ZZZZZZZZZZZZZZZZ" }),
+    nowMs: Date.UTC(2026, 11, 10, 12, 0, 0),
+  });
+  assert.equal(anonymous.status, 403);
+  assert.doesNotMatch(anonymous.body.error, /ouvert/);
+
+  // An older year stays shareable for as long as a window is open, like the page allows.
+  const older = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody(),
+    nowMs: Date.UTC(2027, 11, 20, 12, 0, 0),
+  });
+  assert.equal(older.status, 200, JSON.stringify(older.body));
+  assert.equal(recaps.has(`2026:${OWNER}`), true);
+});
+
+test("the window helpers mirror the schedule of the game configuration", () => {
+  const open = openRecapWindowAt(OPEN_WINDOW_MS);
+  assert.equal(open.year, 2026);
+  assert.equal(new Date(open.start).toISOString(), "2026-12-15T00:00:00.000Z");
+  // The whole closing day belongs to the window.
+  assert.equal(new Date(open.end).toISOString(), "2026-12-31T23:59:59.999Z");
+  assert.deepEqual(windowForRecapYear(2026), open);
+
+  assert.equal(openRecapWindowAt(Date.UTC(2026, 11, 14, 23, 59, 59)), null);
+  assert.equal(openRecapWindowAt(Date.UTC(2027, 0, 1)), null);
+  assert.equal(openRecapWindowAt(0), null);
+
+  assert.equal(canShareRecapYear(2026, OPEN_WINDOW_MS), true);
+  assert.equal(canShareRecapYear(2027, OPEN_WINDOW_MS), false);
+  assert.equal(canShareRecapYear(2025, OPEN_WINDOW_MS), false);
+  assert.equal(RECAP_SCHEDULE.firstYear, 2026);
 });
 
 test("the write refuses a wrong code, a malformed pair and an unknown stats shape", async () => {

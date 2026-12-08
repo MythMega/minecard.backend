@@ -52,6 +52,11 @@ declare global {
   declare function btoa(data: string): string;
   declare function atob(data: string): string;
 
+  /** Web Crypto, as the Worker runtime exposes it: only the randomness the report codes need. */
+  const crypto: {
+    getRandomValues<T extends { length: number }>(array: T): T;
+  };
+
   interface URLSearchParams {
     get(name: string): string | null;
   }
