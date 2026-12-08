@@ -10,8 +10,10 @@
  *     `state` the voluntary status report of the settings panel - no failure, just the console
  *             (info lines included), the visible view and the browser, for the bugs nobody throws
  *             on: a button hidden behind an overlay, a stylesheet a device renders wrong, ...
- *   The text is stored as-is. The envelope (uuid, date, type, code, done) is the only fixed part,
- *   so a new probe in the report does not need a migration.
+ *   The text is stored as-is. The envelope (uuid, date, type, code, done, note) is the only fixed
+ *   part, so a new probe in the report does not need a migration. The `note` is the one field the
+ *   PLAYER writes: a few words typed in the settings, capped at 250 characters
+ *   (`sql/schema/17-user-report-note.sql`).
  *
  * THE CODE
  *   A 16 character A-Z0-9 token, PRIMARY KEY of the row, generated here with
@@ -30,7 +32,7 @@
  *     a static page of the game, so the operator reads the reports from their browser.
  *
  * ROUTES
- *   POST /reports                       { uuid, auth_code, type, text }  -> { ok, code, created }
+ *   POST /reports                 { uuid, auth_code, type, text, note? } -> { ok, code, created }
  *   GET  /admin/reports?status&page     pending|done, 20 per page       -> { ok, ..., reports }
  *   GET  /admin/reports/one?code        one report, full text           -> { ok, report }
  *   POST /admin/reports/done            { code, done }                  -> { ok, code, done }
@@ -44,6 +46,14 @@ export const REPORTS_PAGE_SIZE = 20;
 
 /** Largest report accepted, in bytes once encoded as UTF-8. */
 const MAX_REPORT_BYTES = 64000;
+
+/**
+ * Largest note a report may carry, in characters.
+ *
+ * Mirrors the `CHECK` of `sql/schema/17-user-report-note.sql`, the `maxlength` of the game field and
+ * the cap of the admin page: one number, four places, and this is the one that answers a 400.
+ */
+const MAX_NOTE_CHARS = 250;
 
 /** Kinds the `type` column accepts (`sql/schema/16-user-reports.sql`). */
 const REPORT_TYPES = new Set(["error", "state"]);
@@ -89,6 +99,7 @@ interface ReportRow {
   done: number;
   username: string | null;
   profile_picture_id: string | null;
+  note?: string | null;
   preview?: string | null;
   text?: string;
 }
@@ -102,6 +113,7 @@ interface ReportSummary {
   done: boolean;
   username: string | null;
   profile_picture_id: string | null;
+  note: string;
   preview: string;
 }
 
@@ -235,6 +247,16 @@ async function writeReport(request: Request, db: D1Database): Promise<Response> 
     return jsonResponse({ error: "Le rapport est trop volumineux." }, 413);
   }
 
+  // The player's own words, optional. Refused rather than truncated: a note cut in the middle of
+  // its sentence reads as a bug of the report, and the field is capped on the game side anyway.
+  const note = readString(body, "note");
+  if (note.length > MAX_NOTE_CHARS) {
+    return jsonResponse(
+      { error: `Le champ 'note' ne doit pas dépasser ${MAX_NOTE_CHARS} caractères.` },
+      400
+    );
+  }
+
   try {
     if (!(await authenticateForWrite(db, uuid, authCode))) {
       return jsonResponse({ error: "Code d'authentification invalide." }, 403);
@@ -248,8 +270,10 @@ async function writeReport(request: Request, db: D1Database): Promise<Response> 
     // Idempotence: the very same report from the very same player is one row, whatever the number
     // of taps, retries or reloads. The player gets the code of the row that already exists.
     const existing = await db
-      .prepare("SELECT code FROM userreport WHERE uuid = ? AND type = ? AND text = ? LIMIT 1")
-      .bind(uuid, type, text)
+      .prepare(
+        "SELECT code FROM userreport WHERE uuid = ? AND type = ? AND text = ? AND note = ? LIMIT 1"
+      )
+      .bind(uuid, type, text, note)
       .first<CodeRow>();
     if (existing?.code) {
       return jsonResponse({ ok: true, code: existing.code, created: false }, 200);
@@ -261,9 +285,10 @@ async function writeReport(request: Request, db: D1Database): Promise<Response> 
       try {
         await db
           .prepare(
-            "INSERT INTO userreport (code, uuid, created_at, type, text, done) VALUES (?, ?, ?, ?, ?, 0)"
+            "INSERT INTO userreport (code, uuid, created_at, type, text, note, done) " +
+              "VALUES (?, ?, ?, ?, ?, ?, 0)"
           )
-          .bind(code, uuid, createdAt, type, text)
+          .bind(code, uuid, createdAt, type, text, note)
           .run();
         return jsonResponse({ ok: true, code, created: true }, 200);
       } catch (collision) {
@@ -320,7 +345,7 @@ async function listReports(request: Request, db: D1Database): Promise<Response> 
     const offset = (page - 1) * REPORTS_PAGE_SIZE;
     const rows = await db
       .prepare(
-        `SELECT r.code, r.uuid, r.type, r.created_at, r.done,
+        `SELECT r.code, r.uuid, r.type, r.created_at, r.done, r.note,
                 c.username, c.profile_picture_id, substr(r.text, 1, 400) AS preview
          FROM userreport r
          LEFT JOIN cards c ON c.uuid = r.uuid
@@ -339,6 +364,7 @@ async function listReports(request: Request, db: D1Database): Promise<Response> 
       done: Number(row.done) === 1,
       username: row.username ?? null,
       profile_picture_id: row.profile_picture_id ?? null,
+      note: String(row.note ?? ""),
       preview: buildPreview(row.preview ?? null),
     }));
 
@@ -373,7 +399,7 @@ async function readReport(request: Request, db: D1Database): Promise<Response> {
   try {
     const row = await db
       .prepare(
-        `SELECT r.code, r.uuid, r.type, r.created_at, r.done,
+        `SELECT r.code, r.uuid, r.type, r.created_at, r.done, r.note,
                 c.username, c.profile_picture_id, r.text
          FROM userreport r
          LEFT JOIN cards c ON c.uuid = r.uuid
@@ -396,6 +422,7 @@ async function readReport(request: Request, db: D1Database): Promise<Response> {
           done: Number(row.done) === 1,
           username: row.username ?? null,
           profile_picture_id: row.profile_picture_id ?? null,
+          note: String(row.note ?? ""),
           text: String(row.text ?? ""),
         },
       },

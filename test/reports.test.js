@@ -52,10 +52,13 @@ function reportDb() {
                 return users.has(uuid) ? { auth_code: users.get(uuid) } : null;
               }
               if (/SELECT code FROM userreport WHERE uuid = \? AND type = \? AND text = \?/.test(sql)) {
-                const [uuid, type, text] = values;
+                const [uuid, type, text, note] = values;
                 const row = [...reports.values()].find(
                   (candidate) =>
-                    candidate.uuid === uuid && candidate.type === type && candidate.text === text
+                    candidate.uuid === uuid &&
+                    candidate.type === type &&
+                    candidate.text === text &&
+                    (candidate.note ?? "") === note
                 );
                 return row ? { code: row.code } : null;
               }
@@ -102,6 +105,7 @@ function reportDb() {
                       done: row.done,
                       username: card?.username ?? null,
                       profile_picture_id: card?.profile_picture_id ?? null,
+                      note: row.note ?? "",
                       preview: row.text.slice(0, 400),
                     };
                   });
@@ -115,8 +119,8 @@ function reportDb() {
                 if (!users.has(uuid)) users.set(uuid, authCode);
                 return { success: true, meta: { changes: 1 } };
               }
-              if (/INSERT INTO userreport \(code, uuid, created_at, type, text, done\)/.test(sql)) {
-                const [code, uuid, createdAt, type, text] = values;
+              if (/INSERT INTO userreport \(code, uuid, created_at, type, text, note, done\)/.test(sql)) {
+                const [code, uuid, createdAt, type, text, note] = values;
                 if (reports.has(code)) throw new Error("UNIQUE constraint failed: userreport.code");
                 reports.set(code, {
                   code,
@@ -124,6 +128,7 @@ function reportDb() {
                   created_at: createdAt,
                   type,
                   text,
+                  note,
                   done: 0,
                 });
                 return { success: true, meta: { changes: 1 } };
@@ -193,11 +198,11 @@ function reportBody(overrides = {}) {
  * Seeds one stored report, as a previous send would have.
  *
  * @param {Map<string, object>} reports - Row store of the fake.
- * @param {object} [options] - Code, owner, kind, date, triage flag and text.
+ * @param {object} [options] - Code, owner, kind, date, triage flag, note and text.
  * @returns {string} The code of the seeded row.
  */
-function seedReport(reports, { code = "AAAABBBBCCCCDDDD", uuid = OWNER, type = "error", createdAt = "2026-12-08T10:00:00.000Z", done = 0, text = "boom" } = {}) {
-  reports.set(code, { code, uuid, created_at: createdAt, type, text, done });
+function seedReport(reports, { code = "AAAABBBBCCCCDDDD", uuid = OWNER, type = "error", createdAt = "2026-12-08T10:00:00.000Z", done = 0, note = "", text = "boom" } = {}) {
+  reports.set(code, { code, uuid, created_at: createdAt, type, text, note, done });
   return code;
 }
 
@@ -219,6 +224,60 @@ test("a first report is stored and answered with a 16 character code", async () 
   assert.equal(row.done, 0);
   assert.match(row.text, /state report/);
   assert.match(row.created_at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(row.note, "", "a report sent without a note stores an empty one, never NULL");
+});
+
+test("the note of the player is stored, truncated nowhere, listed and read whole", async () => {
+  const { db, users, reports } = reportDb();
+  users.set(OWNER, AUTH_CODE);
+
+  const note = "  Le bouton Collection reste vide depuis la mise à jour.  ";
+  const sent = await call(db, "/reports", { method: "POST", body: reportBody({ note }) });
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.equal(reports.get(sent.body.code).note, note.trim(), "the note is stored trimmed");
+
+  const list = await call(db, "/admin/reports", { adminKey: ADMIN_KEY });
+  assert.equal(list.status, 200);
+  assert.equal(list.body.reports[0].note, note.trim());
+
+  const one = await call(db, `/admin/reports/one?code=${sent.body.code}`, { adminKey: ADMIN_KEY });
+  assert.equal(one.status, 200);
+  assert.equal(one.body.report.note, note.trim());
+});
+
+test("a note is capped at 250 characters, and two notes make two reports", async () => {
+  const { db, users, reports } = reportDb();
+  users.set(OWNER, AUTH_CODE);
+
+  const tooLong = await call(db, "/reports", {
+    method: "POST",
+    body: reportBody({ note: "a".repeat(251) }),
+  });
+  assert.equal(tooLong.status, 400, "one character above the limit must be refused");
+  assert.match(tooLong.body.error, /250/);
+
+  const atLimit = await call(db, "/reports", {
+    method: "POST",
+    body: reportBody({ note: "a".repeat(250) }),
+  });
+  assert.equal(atLimit.status, 200, "250 characters is the note, not more");
+
+  // The same text with another note is another report: the note is part of what the player sent,
+  // so it takes part in the idempotence check instead of being silently dropped.
+  const other = await call(db, "/reports", {
+    method: "POST",
+    body: reportBody({ note: "un autre mot" }),
+  });
+  assert.equal(other.status, 200);
+  assert.notEqual(other.body.code, atLimit.body.code);
+  assert.equal(reports.size, 2);
+
+  const again = await call(db, "/reports", {
+    method: "POST",
+    body: reportBody({ note: "a".repeat(250) }),
+  });
+  assert.equal(again.body.code, atLimit.body.code, "the very same note still deduplicates");
+  assert.equal(again.body.created, false);
 });
 
 test("the same report sent twice keeps one row and answers the same code", async () => {

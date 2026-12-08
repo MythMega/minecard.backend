@@ -1,0 +1,24 @@
+-- =============================================================================
+-- Optional note of a user report - MineCards
+--
+-- Apply with:
+--   npx wrangler d1 execute minecard-db      --file=./sql/schema/17-user-report-note.sql --remote
+--   npx wrangler d1 execute minecard-db-test --file=./sql/schema/17-user-report-note.sql --remote
+--   npx wrangler d1 execute minecard-db      --file=./sql/schema/17-user-report-note.sql --local
+--
+-- Reference: `sql/schema/16-user-reports.sql`, `src/reportService.ts`, `doc/reports.md`.
+--
+-- WHY IT EXISTS
+--   The text of a report is built by the game and stored as-is: nothing in it is written by the
+--   player. The note is the opposite - the few words the player types in the settings ("le bouton
+--   Collection reste vide depuis la mise a jour"), sent with the report and shown to the operator
+--   beside it. It is optional: a report sent from the crash dialog has none, and the column stays
+--   empty rather than NULL, so no consumer has to special-case it.
+--
+-- 250 CHARACTERS
+--   The limit is part of the contract: the service refuses a longer note with a 400 before it
+--   reaches the table, the game caps its field at 250, and this CHECK is the last line of defence
+--   for anything writing to the database directly (a backup restore, a manual insert).
+-- =============================================================================
+
+ALTER TABLE userreport ADD COLUMN note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 250);

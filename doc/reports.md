@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS userreport (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   type TEXT NOT NULL CHECK (type IN ('error', 'state')),
   text TEXT NOT NULL CHECK (length(text) > 0),
+  note TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 250), -- mots du joueur, facultatif
   done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1)),
   FOREIGN KEY (uuid) REFERENCES users(uuid) ON DELETE CASCADE
 );
@@ -34,6 +35,11 @@ Appliquer la migration :
 npx wrangler d1 execute minecard-db --file=./sql/schema/16-user-reports.sql --remote
 npx wrangler d1 execute minecard-db-test --file=./sql/schema/16-user-reports.sql --remote
 npx wrangler d1 execute minecard-db --file=./sql/schema/16-user-reports.sql --local
+
+# La note du joueur (colonne ajoutée après coup) :
+npx wrangler d1 execute minecard-db --file=./sql/schema/17-user-report-note.sql --remote
+npx wrangler d1 execute minecard-db-test --file=./sql/schema/17-user-report-note.sql --remote
+npx wrangler d1 execute minecard-db --file=./sql/schema/17-user-report-note.sql --local
 ```
 
 `userreport` fait partie des tables sauvegardées et restaurées par `/admin/backup` et
@@ -44,7 +50,7 @@ npx wrangler d1 execute minecard-db --file=./sql/schema/16-user-reports.sql --lo
 ```bash
 curl -X POST https://minecard-backend.jordanmorindev.workers.dev/reports \
   -H "Content-Type: application/json" \
-  -d '{"uuid":"6f9619ff-8b86-4d11-b42d-00cf4fc964ff","auth_code":"AUTH123456789012","type":"state","text":"=== MineCards state report ===\n…"}'
+  -d '{"uuid":"6f9619ff-8b86-4d11-b42d-00cf4fc964ff","auth_code":"AUTH123456789012","type":"state","text":"=== MineCards state report ===\n…","note":"le bouton Collection reste vide"}'
 ```
 
 ```json
@@ -53,7 +59,10 @@ curl -X POST https://minecard-backend.jordanmorindev.workers.dev/reports \
 
 - La paire `uuid` + `auth_code` est celle de toutes les routes privées (`src/authService.ts`).
 - `type` vaut `error` ou `state` ; `text` est limité à 64 000 octets.
-- **Idempotence** : le même rapport (même joueur, même type, même texte) renvoie le MÊME `code`
+- `note` est **facultatif** et limité à **250 caractères** : c'est le seul champ écrit par le joueur
+  (le texte du rapport, lui, est construit par le jeu). Il est enregistré tel quel, sans les espaces
+  de début et de fin ; une note vide est stockée comme une chaîne vide, jamais `NULL`.
+- **Idempotence** : le même rapport (même joueur, même type, même texte, même note) renvoie le MÊME `code`
   avec `created: false` et n'écrit aucune seconde ligne. Un joueur qui renvoie son rapport, ou un
   navigateur qui rejoue la requête, ne remplit donc pas la table.
 - Refus : `400` (paire, type ou texte invalide), `403` (code d'authentification faux), `413`
@@ -102,6 +111,7 @@ Liste :
       "done": false,
       "username": "Steve",
       "profile_picture_id": "steve_01",
+      "note": "le bouton Collection reste vide",
       "preview": "=== MineCards state report === View: opening Browser: Chrome 132"
     }
   ]
