@@ -25,6 +25,7 @@
  */
 
 import { authenticateForRead, authenticateForWrite, isWellFormedAuth } from "./authService.ts";
+import { isDeletedAccount, ownAccountRefusal } from "./accountService.ts";
 
 /** Uploads kept per account: the older ones are deleted after each insert. */
 export const SAVES_KEPT_PER_ACCOUNT = 5;
@@ -120,6 +121,12 @@ async function uploadSave(
 
   if (!(await authenticateForWrite(db, uuid, authCode))) {
     return { status: 403, body: { error: "Code d'authentification invalide pour cet UUID." } };
+  }
+
+  // A deleted account has no online data left: no backup is stored for it until it publishes its
+  // trainer card again, which is what tells the account apart from `deleted_user`.
+  if (await isDeletedAccount(db, uuid)) {
+    return ownAccountRefusal();
   }
 
   await db

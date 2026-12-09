@@ -1,5 +1,12 @@
 -- =============================================================================
--- Tombstone account `deleted_user` - MineCards
+-- LEGACY - Tombstone account `deleted_user` - MineCards
+--
+-- `POST /account/delete` does NOT move anything here any more: a deletion now empties the
+-- trainer card in place and renames it `deleted_user`, so the account, its likes, its trades and
+-- its picks stay on their own UUID and come back when the player publishes a card again. This
+-- script is kept because the tombstone account still exists in the databases that ran an older
+-- deletion, and the rows it holds are the only record of them. Nothing new is written to it, and
+-- it is still refused as a player everywhere.
 --
 -- Apply once per database, BEFORE anyone can use "Supprimer mes données en ligne":
 --   npx wrangler d1 execute minecard-db --file=./sql/schema/admin/create_deleted_user.sql --remote

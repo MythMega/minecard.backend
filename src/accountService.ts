@@ -1,48 +1,77 @@
 /**
  * Account deletion ("Supprimer mes données en ligne") - MineCards backend.
  *
- * A player can erase the data their account stores on the worker. What belongs to
- * them alone disappears; what other players can still see (the likes they received,
- * the trades they took part in) is moved to one tombstone account so a friend's
- * history and the trade statistics never point at a UUID that no longer exists.
- *
- * TOMBSTONE ACCOUNT
- *   `00000000-0000-4000-8000-000000000000` / `deleted_user`, created once by
- *   `sql/schema/admin/create_deleted_user.sql`. Its password is random and it is
- *   refused by every write route, so nobody can log into it: it only keeps the
- *   rows that must survive.
+ * A player can erase the data their account stores on the worker WITHOUT losing the account
+ * itself: the UUID, the secret code, the likes, the trades, the booster openings and the friend
+ * picks stay on the account, and only what makes it a player disappears. Publishing the trainer
+ * card again brings the very same account back, with everything still attached to it.
  *
  * WHAT IS DELETED
- *   `cards`, `favorite`, `wishlist`, `saves` and finally the `users` row. The
- *   trainer card, its pinned cards/trophies, its wishlist and every online backup
- *   belong to this account alone.
+ *   The trainer card loses its content and keeps only the reserved pseudonym `deleted_user`
+ *   (`UPDATE cards`, never `DELETE`: the row is what `GET /cards` needs to name the counterpart
+ *   of a past trade, and what the next publication overwrites). The rows that belong to the card
+ *   alone go with it: `favorite`, `wishlist`, `saves`, the public `yearlyrecap_user` shares and
+ *   the `userreport` rows (they carry the pseudo and the console of the player).
  *
- * WHAT IS REASSIGNED
- *   `likes` (the received-like counter is merged into the tombstone), the rows of
- *   `like_daily_target` (so the sender's like history still names somebody) and
- *   the two UUID columns of `trades` (so the other player's history keeps its
- *   counterpart). Active trades are cancelled first: their escrow is refunded by
- *   the clients, and a cancelled trade is never resurrected.
+ * WHAT IS KEPT, ON THE SAME UUID
+ *   `users` (so the account can come back), `likes`, `like_daily_target`, the two sides of
+ *   `trades` and the picks (`booster_openings`, `booster_picks`). Reassigning them to a shared
+ *   tombstone account used to make several deleted accounts indistinguishable; keeping them on
+ *   their own UUID makes the deletion reversible for ONE account at a time, whatever the number
+ *   of accounts that used it.
  *
- * SQLITE CONSTRAINTS
- *   `trades` has `CHECK (initiator_uuid <> responder_uuid)`, so a trade whose two
- *   players both deleted their account cannot be moved to the tombstone: it is
- *   removed instead, exactly like a like row that would become a self-like. A
- *   reassignment that collides with an existing tombstone row (the same friend
- *   liked on the same UTC day by two deleted accounts) is ignored and the older
- *   duplicate is removed: the primary key keeps the history consistent.
- *
- * Reference: `sql/schema/03-trade-table.sql`, `05-likes.sql`, `07-like-everyone.sql`.
+ * WHAT IS CLOSED
+ *   Active trades are cancelled first: their escrow is refunded by the clients, and a cancelled
+ *   trade is never resurrected. The account is then refused by every route that needs a player
+ *   (likes, trades, friend picks, online saves, lookup), see `isDeletedAccount()` - publishing a
+ *   card again is the only way out, and it is deliberately NOT guarded anywhere.
+
+ * Reference: `sql/schema/03-trade-table.sql`, `05-likes.sql`, `07-like-everyone.sql`,
+ * `18-deleted-user-cards.sql`.
  */
 
-/** Fixed UUID of the tombstone account. Valid v4 shape, so every client accepts it. */
-export const DELETED_USER_UUID = "00000000-0000-4000-8000-000000000000";
-
-/** Pseudo of the tombstone account, reserved in the game and in `POST /cards`. */
+/** Pseudo of a deleted account, reserved in the game and in `POST /cards`. */
 export const DELETED_USERNAME = "deleted_user";
+
+/** Message of the refusal answered when the account a request TARGETS is deleted. */
+export const DELETED_ACCOUNT_ERROR = "Ce joueur a rendu son compte indisponible en ligne.";
+
+/** Machine-readable twin of `DELETED_ACCOUNT_ERROR`, understood by the game. */
+export const DELETED_ACCOUNT_CODE = "deletedUser";
+
+/** Message of the refusal answered to a deleted account calling a social route itself. */
+export const DELETED_OWN_ACCOUNT_ERROR =
+  "Votre compte est indisponible en ligne. Republiez votre carte de dresseur pour le réactiver.";
+
+/** Machine-readable twin of `DELETED_OWN_ACCOUNT_ERROR`, understood by the game. */
+export const DELETED_OWN_ACCOUNT_CODE = "accountUnavailable";
+
+/**
+ * The 403 answered to a deleted account that calls a social route itself.
+ *
+ * One builder for every route: the status, the sentence and the machine-readable code cannot drift
+ * apart from one service to the next.
+ */
+export function ownAccountRefusal() {
+  return {
+    status: 403,
+    body: { error: DELETED_OWN_ACCOUNT_ERROR, code: DELETED_OWN_ACCOUNT_CODE },
+  } as const;
+}
+
+/** The 403 answered when the account a request targets has been deleted. */
+export function deletedPlayerRefusal() {
+  return {
+    status: 403,
+    body: { error: DELETED_ACCOUNT_ERROR, code: DELETED_ACCOUNT_CODE },
+  } as const;
+}
 
 /** Shape of a v4 UUID, as generated by the game. */
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** Any UUID version: the one a card row may carry, as the other routes accept it. */
+const CARD_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** Shape of the secret write code generated and checked by the game. */
 const AUTH_CODE_PATTERN = /^[A-Z0-9]{16}$/;
@@ -59,18 +88,75 @@ export interface AccountRouteResult {
 }
 
 /**
- * Tells whether a pseudo is reserved for the tombstone account.
+ * Tells whether a pseudo is the reserved one.
  *
  * The client uses a "contains" rule for its reserved words (see
- * `ReservedNamesManager`): `deleted_user_fan` must not impersonate the account
- * either. The worker repeats that rule at publication time so a modified client
- * cannot create a second `deleted_user`.
+ * `ReservedNamesManager`): `deleted_user_fan` must not impersonate a deleted account either. The
+ * worker repeats that rule at publication time so a modified client cannot publish a pseudo that
+ * would read as a deleted account.
  *
  * @param {unknown} value - Candidate pseudo.
  * @returns {boolean} True when it contains the reserved pseudo.
  */
 export function isDeletedUsername(value: unknown): boolean {
   return typeof value === "string" && value.trim().toLowerCase().includes(DELETED_USERNAME);
+}
+
+/**
+ * Tells whether an account is in the deleted state.
+ *
+ * The state is read from the PUBLIC card, not from a flag: `deleted_user` is written there by the
+ * deletion and overwritten by the next publication, so the two transitions cannot disagree, and a
+ * database restored from a backup carries the state with it.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {string} uuid - Account UUID.
+ * @returns {Promise<boolean>} True when the account has no player identity any more.
+ */
+export async function isDeletedAccount(db: D1Database, uuid: string): Promise<boolean> {
+  const cleaned = typeof uuid === "string" ? uuid.trim().toLowerCase() : "";
+  if (!CARD_UUID_PATTERN.test(cleaned)) return false;
+  const row = await db
+    .prepare("SELECT username FROM cards WHERE uuid = ?")
+    .bind(cleaned)
+    .first<{ username: string }>();
+  return isDeletedUsername(row?.username);
+}
+
+/**
+ * Reads which of the given UUIDs are in the deleted state.
+ *
+ * Used by the batch routes (likes, friend picks): a deleted account is not a player, so it is
+ * dropped from a list the same way an unknown UUID is, in ONE read instead of one per entry.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {string[]} uuids - Candidate UUIDs.
+ * @returns {Promise<Set<string>>} The UUIDs that carry the reserved pseudonym.
+ */
+export async function deletedAccountsAmong(
+  db: D1Database,
+  uuids: string[]
+): Promise<Set<string>> {
+  const cleaned = Array.from(
+    new Set(
+      uuids
+        .filter((value): value is string => typeof value === "string")
+        .map((value) => value.trim().toLowerCase())
+        .filter((value) => CARD_UUID_PATTERN.test(value))
+    )
+  );
+  if (cleaned.length === 0) return new Set();
+
+  const placeholders = cleaned.map(() => "?").join(", ");
+  const rows = await db
+    .prepare(`SELECT uuid, username FROM cards WHERE uuid IN (${placeholders})`)
+    .bind(...cleaned)
+    .all<{ uuid: string; username: string }>();
+  return new Set(
+    (rows.results ?? [])
+      .filter((row) => isDeletedUsername(row.username))
+      .map((row) => row.uuid)
+  );
 }
 
 /**
@@ -105,8 +191,8 @@ async function authenticate(db: D1Database, uuid: string, authCode: string): Pro
 /**
  * Builds every statement of one deletion, in foreign-key order.
  *
- * The whole list runs through `db.batch`, which D1 executes as one transaction:
- * a failure never leaves the account half deleted.
+ * The whole list runs through `db.batch`, which D1 executes as one transaction: a failure never
+ * leaves the account half deleted.
  *
  * @param {D1Database} db - D1 binding.
  * @param {string} uuid - Account to delete.
@@ -115,7 +201,8 @@ async function authenticate(db: D1Database, uuid: string, authCode: string): Pro
 function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatement[] {
   return [
     // 1. An active trade cannot stay open without its player: cancel it first, so the other
-    //    side's next refresh refunds its escrow and the history reads a closed trade.
+    //    side's next refresh refunds its escrow and the history reads a closed trade. The rows
+    //    stay on THIS uuid: its history is kept, and comes back with the account.
     db
       .prepare(
         `UPDATE trades
@@ -126,84 +213,63 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
            AND (initiator_uuid = ? OR responder_uuid = ?)`
       )
       .bind(uuid, uuid),
-    // 2. A trade whose two players are both the tombstone cannot satisfy
-    //    `CHECK (initiator_uuid <> responder_uuid)`: nobody is left to read it.
+    // 2. The trainer card loses everything it displayed and keeps the reserved pseudonym. The row
+    //    itself stays: `GET /cards` names the counterpart of a past trade with it, and the next
+    //    publication overwrites it in one statement (`POST /cards` upserts on the uuid).
+    //    An UPSERT, so an account that never published a card gets the anonymous one and is in the
+    //    deleted state like every other. `date_first_card` is only written on insert: a date names
+    //    nobody, and the column is NOT NULL.
     db
       .prepare(
-        `DELETE FROM trades
-         WHERE (initiator_uuid = ? AND responder_uuid = ?)
-            OR (initiator_uuid = ? AND responder_uuid = ?)`
-      )
-      .bind(uuid, DELETED_USER_UUID, DELETED_USER_UUID, uuid),
-    // 3. Keep the trade history of every remaining counterpart.
-    db
-      .prepare("UPDATE trades SET initiator_uuid = ? WHERE initiator_uuid = ?")
-      .bind(DELETED_USER_UUID, uuid),
-    db
-      .prepare("UPDATE trades SET responder_uuid = ? WHERE responder_uuid = ?")
-      .bind(DELETED_USER_UUID, uuid),
-    // 4. A like that would become a self-like is impossible: remove it.
-    db
-      .prepare(
-        `DELETE FROM like_daily_target
-         WHERE (liker_uuid = ? AND target_uuid = ?)
-            OR (liker_uuid = ? AND target_uuid = ?)`
-      )
-      .bind(uuid, DELETED_USER_UUID, DELETED_USER_UUID, uuid),
-    // 5. Reassign the two sides independently. OR IGNORE keeps a duplicate day when the
-    //    tombstone already received/liked that friend that day; the leftovers are removed below.
-    db
-      .prepare("UPDATE OR IGNORE like_daily_target SET liker_uuid = ? WHERE liker_uuid = ?")
-      .bind(DELETED_USER_UUID, uuid),
-    db
-      .prepare("UPDATE OR IGNORE like_daily_target SET target_uuid = ? WHERE target_uuid = ?")
-      .bind(DELETED_USER_UUID, uuid),
-    db
-      .prepare("DELETE FROM like_daily_target WHERE liker_uuid = ? OR target_uuid = ?")
-      .bind(uuid, uuid),
-    // 6. Merge the received-like counter into the tombstone instead of dropping it: the total
-    //    number of likes the game has ever recorded stays readable.
-    db
-      .prepare(
-        `INSERT INTO likes (uuid, like_count, bonus_from_like, updated_at)
-         SELECT ?, like_count, bonus_from_like, datetime('now')
-         FROM likes WHERE uuid = ?
+        `INSERT INTO cards (
+           uuid, username, background_card_id, profile_picture_id, title_id, card_color_id,
+           username_color_id, location_id, card_layout, profile_icon_size, profile_icon_align,
+           profile_icon_shape, card_rarity, title_color_id, open_booster, different_cards,
+           date_first_card, level, block_mined, picks, points, updated_at
+         )
+         VALUES (?, ?, 'default', 'default', 'default', 'default', 'default', 'default',
+                 'classic', 'normal', 'center', 'normal', 1, 'auto', 0, 0, date('now'), 1, 0, 0, 0,
+                 datetime('now'))
          ON CONFLICT(uuid) DO UPDATE SET
-           like_count = likes.like_count + excluded.like_count,
-           bonus_from_like = likes.bonus_from_like + excluded.bonus_from_like,
+           username = excluded.username,
+           background_card_id = excluded.background_card_id,
+           profile_picture_id = excluded.profile_picture_id,
+           title_id = excluded.title_id,
+           card_color_id = excluded.card_color_id,
+           username_color_id = excluded.username_color_id,
+           location_id = excluded.location_id,
+           card_layout = excluded.card_layout,
+           profile_icon_size = excluded.profile_icon_size,
+           profile_icon_align = excluded.profile_icon_align,
+           profile_icon_shape = excluded.profile_icon_shape,
+           card_rarity = excluded.card_rarity,
+           title_color_id = excluded.title_color_id,
+           open_booster = excluded.open_booster,
+           different_cards = excluded.different_cards,
+           level = excluded.level,
+           block_mined = excluded.block_mined,
+           picks = excluded.picks,
+           points = excluded.points,
            updated_at = datetime('now')`
       )
-      .bind(DELETED_USER_UUID, uuid),
-    db.prepare("DELETE FROM likes WHERE uuid = ?").bind(uuid),
-    // 7. What belongs to this account alone disappears. `cards`, `favorite`, `wishlist` and
-    //    `saves` would also cascade with the `users` row, but deleting them explicitly keeps
-    //    the intent readable and survives a schema without the cascade.
-    db.prepare("DELETE FROM cards WHERE uuid = ?").bind(uuid),
+      .bind(uuid, DELETED_USERNAME),
+    // 3. What the card alone displayed: the favourites, the wishlist and the online backups. They
+    //    are re-uploaded with the next publication or with "Sauvegarde en ligne", and the account
+    //    keeps its own copy of every one of them.
     db.prepare("DELETE FROM favorite WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM wishlist WHERE uuid = ?").bind(uuid),
     db.prepare("DELETE FROM saves WHERE uuid = ?").bind(uuid),
-    db.prepare("DELETE FROM booster_openings WHERE uuid = ?").bind(uuid),
-    // A public share points at this account: remove it with the account so the link stops
-    // resolving instead of showing a profile that no longer exists.
+    // 4. A public share points at this account: remove it so the link stops resolving instead of
+    //    showing a profile that no longer exists. Publishing a recap again recreates it.
     db.prepare("DELETE FROM yearlyrecap_user WHERE uuid = ?").bind(uuid),
-    // The reports of this account: they carry its pseudo, its browser and its console, so they
-    // leave with the account like its cards and its backups.
+    // 5. The reports of this account: they carry its pseudo, its browser and its console, so they
+    //    leave with the identity they describe.
     db.prepare("DELETE FROM userreport WHERE uuid = ?").bind(uuid),
-    // The cards taken from (and by) this account: nobody is left to notify, and the
-    // friendship it paid belongs to a save that is going away.
-    db
-      .prepare("DELETE FROM booster_picks WHERE picker_uuid = ? OR owner_uuid = ?")
-      .bind(uuid, uuid),
-    db.prepare("DELETE FROM users WHERE uuid = ?").bind(uuid),
   ];
 }
 
 /**
- * `POST /account/delete` - erases the online data of one authenticated account.
- *
- * The tombstone account must already exist: without it, the reassignments would
- * fail the foreign keys and the whole batch would roll back. The client is told
- * to run `sql/schema/admin/create_deleted_user.sql` in that case.
+ * `POST /account/delete` - erases the online identity of one authenticated account.
  *
  * @param {Request} request - Incoming request.
  * @param {D1Database} db - D1 binding.
@@ -233,26 +299,8 @@ export async function handleAccountRequest(
   if (!UUID_PATTERN.test(uuid) || !AUTH_CODE_PATTERN.test(authCode)) {
     return { status: 400, body: { error: "UUID ou code d'authentification invalide." } };
   }
-  // The tombstone itself is never deletable, even if its random code leaked.
-  if (uuid === DELETED_USER_UUID) {
-    return { status: 403, body: { error: "Ce compte ne peut pas être supprimé." } };
-  }
   if (!(await authenticate(db, uuid, authCode))) {
     return { status: 403, body: { error: "Authentification invalide pour cet UUID." } };
-  }
-
-  const tombstone = await db
-    .prepare("SELECT uuid FROM users WHERE uuid = ?")
-    .bind(DELETED_USER_UUID)
-    .first<{ uuid: string }>();
-  if (!tombstone) {
-    return {
-      status: 503,
-      body: {
-        error:
-          "Le compte deleted_user n'existe pas encore. Appliquez sql/schema/admin/create_deleted_user.sql.",
-      },
-    };
   }
 
   const results = await db.batch(buildDeletionStatements(db, uuid));
@@ -261,9 +309,7 @@ export async function handleAccountRequest(
   return {
     status: 200,
     body: {
-      deleted: true,
       cancelled_trades: cancelled,
-      reassigned_to: DELETED_USER_UUID,
     },
   };
 }

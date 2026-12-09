@@ -91,7 +91,9 @@ function tradeDb({ rarity = 6, stars = 4 } = {}) {
             return {
               async first() {
                 if (/SELECT auth_code FROM users/.test(sql)) return { auth_code: AUTH_CODE };
-                if (/SELECT uuid FROM users WHERE uuid/.test(sql)) return { uuid: RESPONDER };
+                // The responder has a published card: the route reads its pseudo (a deleted account
+                // carries the reserved one and is refused before this point).
+                if (/SELECT username FROM cards WHERE uuid/.test(sql)) return { username: "Répondeur" };
                 if (/SELECT id FROM trades WHERE initiator_uuid/.test(sql)) return null;
                 if (/SELECT \* FROM trades WHERE id/.test(sql)) return row;
                 return null;

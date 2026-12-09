@@ -33,7 +33,12 @@
  * Reference: `sql/schema/trade-table.sql` and `doc/trades.md`.
  */
 
-import { DELETED_USER_UUID } from "./accountService.ts";
+import {
+  deletedPlayerRefusal,
+  isDeletedAccount,
+  isDeletedUsername,
+  ownAccountRefusal,
+} from "./accountService.ts";
 
 /** Rarities a trade can involve. Rarity 6 (Unique) opens at four friendship stars. */
 export const MIN_TRADE_RARITY = 1;
@@ -368,6 +373,11 @@ export async function handleTradeRequest(
   if (!(await authenticate(db, uuid, authCode))) {
     return { status: 403, body: { error: "Authentification invalide pour cet UUID." } };
   }
+  // Every POST of `/trades` accepts, refuses, claims or proposes a card: a deleted account has no
+  // card and no player identity, so it can read its history (GET) but never move a trade again.
+  if (await isDeletedAccount(db, uuid)) {
+    return ownAccountRefusal();
+  }
   switch (path) {
     case "/trades":
       return createTrade(db, body, uuid);
@@ -598,18 +608,16 @@ async function createTrade(
   if (responderUuid === "" || responderUuid === uuid) {
     return { status: 400, body: { error: "Le destinataire de l'échange est invalide." } };
   }
-  // The tombstone account has a `users` row so the history can reference it, but it is not a
-  // player: nobody can send it a trade.
-  if (responderUuid === DELETED_USER_UUID) {
-    return { status: 404, body: { error: "Ce joueur n'a pas publié sa carte de dresseur." } };
-  }
-
   const target = await db
-    .prepare("SELECT uuid FROM users WHERE uuid = ?")
+    .prepare("SELECT username FROM cards WHERE uuid = ?")
     .bind(responderUuid)
-    .first<{ uuid: string }>();
+    .first<{ username: string }>();
   if (!target) {
     return { status: 404, body: { error: "Ce joueur n'a pas publié sa carte de dresseur." } };
+  }
+  // A deleted account is not a player any more: nobody can send it a trade, and it says why.
+  if (isDeletedUsername(target.username)) {
+    return deletedPlayerRefusal();
   }
 
   const rawRarity = Number(body.rarity);

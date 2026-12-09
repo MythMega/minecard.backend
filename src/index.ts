@@ -274,8 +274,8 @@ export default {
         return adminResponse;
       }
 
-      // Account deletion owns `/account/delete`: it erases what belongs to the
-      // account and moves the shared history to the `deleted_user` tombstone.
+      // Account deletion owns `/account/delete`: it wipes the trainer card and the rows that
+      // belong to it, keeping the account itself (and its likes, trades and picks) in place.
       const accountResult = await handleAccountRequest(request, db, path);
       if (accountResult) {
         return jsonResponse(accountResult.body, accountResult.status);

@@ -51,6 +51,12 @@ import {
   authenticateForWrite,
   isWellFormedAuth,
 } from "./authService.ts";
+import {
+  deletedAccountsAmong,
+  deletedPlayerRefusal,
+  isDeletedAccount,
+  ownAccountRefusal,
+} from "./accountService.ts";
 
 /** Openings kept per account: the friend pick only ever reads the newest ones. */
 export const OPENINGS_KEPT_PER_ACCOUNT = 10;
@@ -557,6 +563,11 @@ async function friendPicks(
   // because losing the packs of the day over a preference would be the wrong trade.
   const preferredSet = readToken(body.preferred_set, PREFERRED_SET_MAX);
   const cutoff = new Date(Date.now() - FRIEND_PICK_MAX_AGE_HOURS * 3_600_000).toISOString();
+  // A deleted account keeps its openings, but it is not a player any more: its packs are not
+  // dealt, exactly as if it had never uploaded one.
+  const deletedFriends = await deletedAccountsAmong(db, friends);
+  const activeFriends = friends.filter((friend) => !deletedFriends.has(friend));
+
   // `uuid|code` already offered by THIS answer: two rows for the same friend must
   // never show the same pack twice.
   const taken = new Set<string>();
@@ -569,7 +580,7 @@ async function friendPicks(
     cards: string[];
   }> = [];
 
-  for (const friend of friends) {
+  for (const friend of activeFriends) {
     if (picks.length >= FRIEND_PICKS_MAX) break;
     const rows = await readRecentOpenings(db, friend, cutoff);
     const candidates = rows.filter((row) => {
@@ -717,6 +728,12 @@ async function recordTaken(
 
   if (!(await authenticateForWrite(db, uuid, authCode))) {
     return { status: 403, body: { error: "Code d'authentification invalide pour cet UUID." } };
+  }
+
+  // A pack uploaded by an account that has since deleted its data is still stored, but nobody may
+  // take from it: the pick would pay a friendship the account can no longer see.
+  if (await isDeletedAccount(db, owner)) {
+    return deletedPlayerRefusal();
   }
 
   // The pack has to be one of the owner's uploads: a pick is not a gift the
@@ -894,6 +911,12 @@ export async function handlePickRequest(
     body = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
   } catch {
     return { status: 400, body: { error: "JSON invalide." } };
+  }
+
+  // A deleted account keeps its packs and its picks, but no longer plays: one check covers every
+  // write route below, whatever it does with the account.
+  if (await isDeletedAccount(db, readString(body, "uuid").toLowerCase())) {
+    return ownAccountRefusal();
   }
 
   switch (path) {

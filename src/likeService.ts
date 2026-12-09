@@ -32,6 +32,13 @@
  * `doc/likes.md`.
  */
 
+import {
+  deletedPlayerRefusal,
+  isDeletedAccount,
+  isDeletedUsername,
+  ownAccountRefusal,
+} from "./accountService.ts";
+
 /** Maximum number of UUIDs a batch read answers. Mirrors the card batch read. */
 const MAX_LIKE_BATCH = 100;
 
@@ -522,11 +529,15 @@ async function likeFriend(
   }
 
   const target = await db
-    .prepare("SELECT uuid FROM users WHERE uuid = ?")
+    .prepare("SELECT username FROM cards WHERE uuid = ?")
     .bind(targetUuid)
-    .first<{ uuid: string }>();
+    .first<{ username: string }>();
   if (!target) {
     return { status: 404, body: { error: "Ce joueur n'a pas de compte en ligne." } };
+  }
+  // A deleted account is not a player any more: nobody likes it, and it says so.
+  if (isDeletedUsername(target.username)) {
+    return deletedPlayerRefusal();
   }
 
   if ((await giveLike(db, likerUuid, targetUuid)) === "already") {
@@ -594,15 +605,17 @@ async function likeBatch(
   }
 
   const candidates = requested.filter((value) => value !== likerUuid);
+  // One read answers both questions: who has a published card (the only likeable players), and
+  // which card carries the reserved pseudo. A deleted account is simply not a target any more.
   const known = new Set<string>();
   if (candidates.length > 0) {
     const placeholders = candidates.map(() => "?").join(", ");
     const rows = await db
-      .prepare(`SELECT uuid FROM users WHERE uuid IN (${placeholders})`)
+      .prepare(`SELECT uuid, username FROM cards WHERE uuid IN (${placeholders})`)
       .bind(...candidates)
-      .all<{ uuid: string }>();
+      .all<{ uuid: string; username: string }>();
     for (const row of rows.results ?? []) {
-      if (typeof row.uuid === "string") known.add(row.uuid);
+      if (typeof row.uuid === "string" && !isDeletedUsername(row.username)) known.add(row.uuid);
     }
   }
 
@@ -669,6 +682,10 @@ export async function handleLikesRequest(
     const authCode = readString(body, "auth_code");
     if (!(await authenticate(db, uuid, authCode))) {
       return { status: 403, body: { error: "Authentification invalide pour cet UUID." } };
+    }
+    // A deleted account has no player identity: it can read, never like.
+    if (await isDeletedAccount(db, uuid)) {
+      return ownAccountRefusal();
     }
     return path === "/likes/friend" ? likeFriend(db, body, uuid) : likeBatch(db, body, uuid);
   }
