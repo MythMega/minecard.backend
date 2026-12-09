@@ -63,8 +63,53 @@ const SAVE_VERSION = 1;
 /** Shape of a v4 UUID, used to reject a malformed partner before reading the database. */
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+/**
+ * Longest collection key an exchange may name: far above a real key, so no client stores a blob.
+ */
+const MAX_WANTED_CARD_KEY_LENGTH = 120;
+
 /** Statuses that still wait for an answer (they expire after 24 h). */
 const OPEN_REQUEST_STATUSES = ["pending", "proposed"] as const;
+
+/**
+ * Reads the collection key of the card an initiator asks for.
+ *
+ * The key stays opaque, exactly like a wishlist key: only its length and its control characters
+ * are bounded. An absent field is not an error, it only means "no specific card".
+ *
+ * @param {unknown} raw - Value of the `wanted_card_key` field.
+ * @returns {string | null} The key, or null when it cannot be one.
+ */
+export function readWantedCardKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim();
+  if (key === "" || key.length > MAX_WANTED_CARD_KEY_LENGTH) return null;
+  if (/[\u0000-\u001f\u007f]/.test(key)) return null;
+  return key;
+}
+
+/**
+ * Reads the collection of a player from their newest online save, with the number of copies.
+ *
+ * The browser keeps the real collection: the only shared copy is the save uploaded to `/saves`,
+ * which is why every check of a duplicate goes through the worker's own storage.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {string} playerUuid - Player whose save is read.
+ * @returns {Promise<Map<string, number> | null>} Key -> copies, or null when the player never
+ *   uploaded a save. Throws when the stored save cannot be read.
+ */
+async function readPlayerCollection(
+  db: D1Database,
+  playerUuid: string
+): Promise<Map<string, number> | null> {
+  const row = await db
+    .prepare("SELECT save_blob FROM saves WHERE uuid = ? ORDER BY id DESC LIMIT 1")
+    .bind(playerUuid)
+    .first<{ save_blob: string }>();
+  if (!row) return null;
+  return readSaveCollection(row.save_blob);
+}
 
 /** Every status a trade can carry. */
 export type TradeStatus =
@@ -101,6 +146,16 @@ interface TradeRow {
   initiator_card_json: string;
   responder_card_key: string | null;
   responder_card_json: string | null;
+  /**
+   * Card the initiator asked for, or null for a plain request.
+   *
+   * The collection of a player lives in their browser, so the worker only knows the KEY the
+   * requester named. The responder's fast answer is checked against their newest online save: the
+   * key must be there with at least two copies, one being the card they give.
+   */
+  wanted_card_key: string | null;
+  /** Set when the responder confirmed the wanted card and the trade was accepted at once. */
+  fast_accepted_at: string | null;
   sparks_cost: number;
   ender_eyes_cost: number;
   created_at: string;
@@ -290,6 +345,10 @@ function buildTradeView(row: TradeRow, viewerUuid: string, usernames: Map<string
     sparks_cost: row.sparks_cost,
     ender_eyes_cost: row.ender_eyes_cost,
     my_role: row.initiator_uuid === viewerUuid ? "initiator" : "responder",
+    // The card the initiator asked for, when there is one: the responder can confirm it instead of
+    // choosing a card, which accepts the trade at once (`POST /trades/respond`, action `fast`).
+    wanted_card_key: row.wanted_card_key ?? null,
+    fast_accepted: row.fast_accepted_at !== null,
     initiator: {
       uuid: row.initiator_uuid,
       username: usernames.get(row.initiator_uuid) ?? "",
@@ -399,21 +458,7 @@ export async function handleTradeRequest(
 }
 
 /**
- * Reads one `collection` row of a `.save` payload, keeping only its usable key.
- *
- * @param {unknown} row - Raw row of `stores.collection`.
- * @returns {string} The collection key, or an empty string.
- */
-function readSaveCardKey(row: unknown): string {
-  if (!row || typeof row !== "object" || Array.isArray(row)) return "";
-  const record = row as Record<string, unknown>;
-  const key = typeof record.key === "string" ? record.key.trim() : "";
-  const quantity = Number(record.quantity);
-  return key !== "" && Number.isFinite(quantity) && quantity > 0 ? key : "";
-}
-
-/**
- * Decompresses the text of a `.save` file and returns the collection keys it carries.
+ * Decompresses the text of a `.save` file and returns its collection with the number of copies.
  *
  * The file is Base64 of a `deflate` stream (see the game's `SaveFile` and `Compression.js`).
  * The worker only reads the `collection` store: everything else stays opaque. A malformed or
@@ -421,9 +466,9 @@ function readSaveCardKey(row: unknown): string {
  * nothing.
  *
  * @param {string} text - `save_blob` of the newest online save.
- * @returns {Promise<string[]>} The owned collection keys, without duplicates.
+ * @returns {Promise<Map<string, number>>} The owned keys, with the number of copies of each.
  */
-async function readSaveCollectionKeys(text: string): Promise<string[]> {
+async function readSaveCollection(text: string): Promise<Map<string, number>> {
   const runtime = globalThis as unknown as {
     DecompressionStream?: new (format: string) => unknown;
     ReadableStream?: new (source: {
@@ -455,12 +500,18 @@ async function readSaveCollectionKeys(text: string): Promise<string[]> {
     throw new Error("The save payload does not carry a v1 collection.");
   }
 
-  const keys = new Set<string>();
+  // A key may appear on several rows of an older save: the copies are summed, because the whole
+  // point of the fast trade is to know whether a player holds a DUPLICATE.
+  const quantities = new Map<string, number>();
   for (const row of stores.collection) {
-    const key = readSaveCardKey(row);
-    if (key !== "") keys.add(key);
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+    const record = row as Record<string, unknown>;
+    const key = typeof record.key === "string" ? record.key.trim() : "";
+    const quantity = Number(record.quantity);
+    if (key === "" || !Number.isFinite(quantity) || quantity <= 0) continue;
+    quantities.set(key, (quantities.get(key) ?? 0) + Math.trunc(quantity));
   }
-  return Array.from(keys);
+  return quantities;
 }
 
 /**
@@ -511,18 +562,28 @@ async function readPartnerCards(
   if (!row) {
     return {
       status: 200,
-      body: { exists: false, saved_at: null, cards: [], rarity, rarity_known: false },
+      body: {
+        exists: false,
+        saved_at: null,
+        cards: [],
+        quantities: {},
+        rarity,
+        rarity_known: false,
+      },
     };
   }
 
   try {
-    const cards = await readSaveCollectionKeys(row.save_blob);
+    const quantities = await readSaveCollection(row.save_blob);
     return {
       status: 200,
       body: {
         exists: true,
         saved_at: row.created_at,
-        cards,
+        // The keys keep the shape the trade dialog already reads, and `quantities` names the
+        // copies: a fast-trade suggestion needs the cards the player holds TWICE.
+        cards: Array.from(quantities.keys()),
+        quantities: Object.fromEntries(quantities),
         rarity,
         rarity_known: false,
       },
@@ -635,6 +696,30 @@ async function createTrade(
     return { status: 400, body: { error: validation.error } };
   }
 
+  // Optional: the initiator names the card they want. The worker reads no catalogue, so the key is
+  // only bounded here; the responder's side is checked against their own online save when they
+  // answer with it (see `acceptWantedCard`).
+  let wantedCardKey: string | null = null;
+  const rawWanted = body.wanted_card_key;
+  if (rawWanted !== undefined && rawWanted !== null && rawWanted !== "") {
+    wantedCardKey = readWantedCardKey(rawWanted);
+    if (wantedCardKey === null) {
+      return {
+        status: 400,
+        body: { code: "invalidWantedCard", error: "La carte demandée est invalide." },
+      };
+    }
+    if (wantedCardKey === validation.card.key) {
+      return {
+        status: 400,
+        body: {
+          code: "invalidWantedCard",
+          error: "Un échange ne peut pas demander la carte déjà proposée.",
+        },
+      };
+    }
+  }
+
   const open = await db
     .prepare(
       `SELECT id FROM trades WHERE initiator_uuid = ? AND status IN ('pending', 'proposed') LIMIT 1`
@@ -653,9 +738,9 @@ async function createTrade(
       .prepare(
         `INSERT INTO trades
           (id, status, rarity, initiator_uuid, responder_uuid,
-           initiator_card_key, initiator_card_json,
+           initiator_card_key, initiator_card_json, wanted_card_key,
            sparks_cost, ender_eyes_cost, expires_at)
-         VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, datetime('now', '+${TRADE_EXPIRY_HOURS} hours'))`
+         VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+${TRADE_EXPIRY_HOURS} hours'))`
       )
       .bind(
         id,
@@ -664,6 +749,7 @@ async function createTrade(
         responderUuid,
         validation.card.key,
         JSON.stringify(validation.card),
+        wantedCardKey,
         cost.sparks,
         cost.enderEyes
       )
@@ -680,6 +766,124 @@ async function createTrade(
   }
   const usernames = await loadUsernames(db, [trade]);
   return { status: 201, body: { trade: buildTradeView(trade, uuid, usernames) } };
+}
+
+/**
+ * Checks that a player really holds a duplicate of a card, from their newest online save.
+ *
+ * The worker has no access to a browser collection: the only shared copy is the save uploaded to
+ * `/saves`. The check is deliberately strict - no save, an unreadable one, or a single copy all
+ * refuse the confirmation - because accepting a card the player cannot give would freeze the trade
+ * on a card that never leaves their collection.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {string} playerUuid - Player confirming the card.
+ * @param {string} cardKey - Collection key they claim to hold twice.
+ * @returns {Promise<"ok" | "noSave" | "notDuplicate" | "invalidSave">} The verdict.
+ */
+async function checkWantedDuplicate(
+  db: D1Database,
+  playerUuid: string,
+  cardKey: string
+): Promise<"ok" | "noSave" | "notDuplicate" | "invalidSave"> {
+  let quantities: Map<string, number> | null;
+  try {
+    quantities = await readPlayerCollection(db, playerUuid);
+  } catch (error) {
+    console.warn("Trade: the responder's online save could not be read.", error);
+    return "invalidSave";
+  }
+  if (!quantities) return "noSave";
+  return (quantities.get(cardKey) ?? 0) >= 2 ? "ok" : "notDuplicate";
+}
+
+/**
+ * `POST /trades/respond` with `action: "fast"` - B confirms the card A asked for.
+ *
+ * The confirmation skips the counter-proposal: the trade becomes `accepted` at once, so both
+ * players only have to claim the card they receive. That is allowed only when
+ *
+ *   1. the request named a card (`wanted_card_key`),
+ *   2. the responder sends exactly that card,
+ *   3. their newest online save holds it at least twice,
+ *
+ * and the update is guarded by the current status, like every other transition. A responder who
+ * prefers another card answers with the plain `propose` action and keeps the slow workflow.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @param {TradeRow} trade - Trade being answered.
+ * @param {Record<string, unknown>} body - Request body.
+ * @param {string} uuid - Authenticated responder.
+ * @returns {Promise<TradeRouteResult>} The result.
+ */
+async function acceptWantedCard(
+  db: D1Database,
+  trade: TradeRow,
+  body: Record<string, unknown>,
+  uuid: string
+): Promise<TradeRouteResult> {
+  if (!trade.wanted_card_key) {
+    return {
+      status: 400,
+      body: { code: "noWantedCard", error: "Cet échange ne demande aucune carte précise." },
+    };
+  }
+  if (!isRarityOpenAtFriendship(trade.rarity, Number(body.friendship_stars))) {
+    return {
+      status: 400,
+      body: { error: "La rareté 6 ne s'échange qu'à partir de 4 étoiles d'amitié." },
+    };
+  }
+  const validation = validateTradeCard(body.card, trade.rarity);
+  if (!validation.ok) {
+    return { status: 400, body: { error: validation.error } };
+  }
+  if (validation.card.key !== trade.wanted_card_key) {
+    return {
+      status: 400,
+      body: {
+        code: "wantedMismatch",
+        error: "Cette carte n'est pas celle qui a été demandée.",
+      },
+    };
+  }
+  if (validation.card.key === trade.initiator_card_key) {
+    return { status: 400, body: { error: "Vous ne pouvez pas proposer la carte déjà proposée." } };
+  }
+
+  const verdict = await checkWantedDuplicate(db, uuid, validation.card.key);
+  if (verdict === "invalidSave") {
+    return {
+      status: 422,
+      body: { code: "invalidSave", error: "Votre sauvegarde en ligne est illisible." },
+    };
+  }
+  if (verdict !== "ok") {
+    return {
+      status: 409,
+      body: {
+        code: "wantedUnavailable",
+        error:
+          verdict === "noSave"
+            ? "Envoyez une sauvegarde en ligne pour confirmer cette carte."
+            : "Vous n'avez plus deux exemplaires de cette carte.",
+      },
+    };
+  }
+
+  const updated = await db
+    .prepare(
+      `UPDATE trades
+       SET status = 'accepted', responder_card_key = ?, responder_card_json = ?,
+           fast_accepted_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ? AND status IN ('pending', 'proposed')`
+    )
+    .bind(validation.card.key, JSON.stringify(validation.card), trade.id)
+    .run();
+  if ((updated.meta?.changes ?? 0) === 0) {
+    return { status: 409, body: { error: "Cet échange a déjà été clos." } };
+  }
+  return { status: 200, body: { trade_id: trade.id, status: "accepted", fast: true } };
 }
 
 /**
@@ -717,6 +921,10 @@ async function respondToTrade(
       return { status: 409, body: { error: "Cet échange a déjà été clos." } };
     }
     return { status: 200, body: { trade_id: trade.id, status: "declined" } };
+  }
+
+  if (action === "fast") {
+    return acceptWantedCard(db, trade, body, uuid);
   }
 
   if (action !== "propose") {

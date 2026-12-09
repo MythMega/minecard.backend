@@ -251,6 +251,48 @@ paire `uuid`/`auth_code` invalide `403`. Seules des **clés de collection** d'un
 sauvegarde envoyée en ligne sont exposées, jamais le reste du fichier, et
 uniquement à un joueur authentifié.
 
+## Trade rapide (carte demandée)
+
+Un échange peut **nommer la carte attendue** : `POST /trades` accepte un champ optionnel
+`wanted_card_key` (la clé de collection d'une carte que le destinataire possède en double). Il est
+stocké tel quel dans `trades.wanted_card_key`, sans interprétation : le worker ne connaît pas le
+catalogue. Un échange sans ce champ suit le cycle classique, sans aucun changement.
+
+Côté jeu, `js/business/FastTradeManager.js` propose des échanges équilibrés (une carte que l'autre
+n'a pas contre une carte que vous n'avez pas, même rareté), triés par prix, et envoie la carte reçue
+comme `wanted_card_key`. Le destinataire voit la carte demandée dans la vue de l'échange.
+
+### `POST /trades/respond` avec `action: "fast"`
+
+Le destinataire confirme la carte demandée au lieu d'en choisir une :
+
+```json
+{
+  "uuid": "…", "auth_code": "…", "trade_id": "…",
+  "action": "fast", "friendship_stars": 3,
+  "card": { "key": "…", "card_id": "…", "style": "classic", "set": "A1", "rarity": 3, "name": "…" }
+}
+```
+
+Le worker vérifie, dans cet ordre :
+
+1. l'échange nomme bien une carte (`wanted_card_key` non nul), sinon `400 { code: "noWantedCard" }` ;
+2. la rareté 6 exige 4 étoiles d'amitié, comme partout ;
+3. `card.key` est exactement `wanted_card_key`, sinon `400 { code: "wantedMismatch" }` — un
+   destinataire qui préfère une autre carte utilise `action: "propose"` et reprend le workflow lent ;
+4. la **sauvegarde en ligne la plus récente du destinataire** contient cette clé **au moins deux
+   fois** (`saves`, `save_blob` décompressé, quantités additionnées). Pas de sauvegarde, une
+   sauvegarde illisible ou un seul exemplaire refusent : `409 { code: "wantedUnavailable" }` ou
+   `422 { code: "invalidSave" }`.
+
+Si tout est valide, l'échange passe directement à `accepted` (colonne `fast_accepted_at`) : les deux
+joueurs n'ont plus qu'à récupérer la carte reçue, comme pour une contre-proposition acceptée. La mise
+à jour est gardée par `WHERE status IN ('pending', 'proposed')`, donc une réponse tardive reçoit
+`409` sans rien modifier.
+
+`POST /trades/missing` renvoie maintenant aussi `quantities` (clé -> nombre d'exemplaires) en plus de
+`cards` : c'est ce qui permet au client de ne proposer que des doublons.
+
 ## Statistiques (locales)
 
 Le worker ne tient **aucune** statistique d'échanges : elles vivent dans la

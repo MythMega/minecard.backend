@@ -20,6 +20,7 @@ import {
   getTradeCost,
   handleTradeRequest,
   isRarityOpenAtFriendship,
+  readWantedCardKey,
 } from "../src/tradeService.ts";
 
 const INITIATOR = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
@@ -171,10 +172,11 @@ test("creating a rarity 6 trade from four stars stores the price of the table", 
   assert.equal(result.body.trade.rarity, 6);
   assert.equal(inserts.length, 1);
   const values = inserts[0].values;
-  // (id, rarity, initiator, responder, key, json, sparks, eyes)
+  // (id, rarity, initiator, responder, key, json, wanted_card, sparks, eyes)
   assert.equal(values[1], 6);
-  assert.equal(values[6], 36);
-  assert.equal(values[7], 5);
+  assert.equal(values[6], null);
+  assert.equal(values[7], 36);
+  assert.equal(values[8], 5);
 });
 
 test("the responder side of a rarity 6 trade is gated on its own stars", async () => {
@@ -309,6 +311,11 @@ test("the missing-cards route reads the collection keys of the partner's newest 
     "SERIE-A1 _ W001_classic",
     "SERIE-A1 _ W002_fullart",
   ]);
+  // The copies of one key are summed: the fast trade only offers a duplicate.
+  assert.deepEqual(result.body.quantities, {
+    "SERIE-A1 _ W001_classic": 7,
+    "SERIE-A1 _ W002_fullart": 1,
+  });
   // The worker has no card catalogue: it returns every key and the client filters the rarity.
   assert.equal(result.body.rarity, 3);
   assert.equal(result.body.rarity_known, false);
@@ -325,6 +332,7 @@ test("the missing-cards route answers an empty list when the partner never uploa
     exists: false,
     saved_at: null,
     cards: [],
+    quantities: {},
     rarity: null,
     rarity_known: false,
   });
@@ -353,6 +361,194 @@ test("the missing-cards route refuses a malformed partner and an unreadable save
   });
   assert.equal(unreadable.status, 422);
   assert.equal(unreadable.body.code, "invalidSave");
+});
+
+/**
+ * D1 stand-in for the fast answer: one auth row, one trade row and, optionally, one online save.
+ *
+ * @param {{save?: string|null, status?: string, wanted?: string|null, authCode?: string}} [options]
+ *   - Stored rows and trade shape.
+ * @returns {{db: object, writes: Array<{sql: string, values: unknown[]}>}} The fake and its writes.
+ */
+function fastDb({ save = null, status = "pending", wanted = "SERIE-A1 _ W002_classic", authCode = AUTH_CODE } = {}) {
+  const writes = [];
+  const initiatorCard = {
+    key: "SERIE-A1 _ W001_classic",
+    card_id: "SERIE-A1 / W001",
+    style: "classic",
+    set: "A1",
+    rarity: 3,
+    name: "Creeper",
+  };
+  const row = {
+    id: "trade-id",
+    status,
+    rarity: 3,
+    initiator_uuid: INITIATOR,
+    responder_uuid: RESPONDER,
+    initiator_card_key: initiatorCard.key,
+    initiator_card_json: JSON.stringify(initiatorCard),
+    responder_card_key: null,
+    responder_card_json: null,
+    wanted_card_key: wanted,
+    fast_accepted_at: null,
+    sparks_cost: 9,
+    ender_eyes_cost: 3,
+    created_at: "2026-12-01 00:00:00",
+    updated_at: "2026-12-01 00:00:00",
+    expires_at: "2026-12-02 00:00:00",
+    initiator_claimed_at: null,
+    responder_claimed_at: null,
+    closed_at: null,
+  };
+  return {
+    writes,
+    db: {
+      prepare(sql) {
+        return {
+          bind(...values) {
+            return {
+              async first() {
+                if (/SELECT auth_code FROM users/.test(sql)) return { auth_code: authCode };
+                if (/FROM saves WHERE uuid/.test(sql)) {
+                  return save === null
+                    ? null
+                    : { save_blob: save, created_at: "2026-12-01 00:00:00" };
+                }
+                if (/SELECT \* FROM trades WHERE id/.test(sql)) return row;
+                return null;
+              },
+              async all() {
+                return { results: [] };
+              },
+              async run() {
+                writes.push({ sql, values });
+                return { success: true, meta: { changes: 1 } };
+              },
+            };
+          },
+        };
+      },
+    },
+  };
+}
+
+/**
+ * Body of a fast answer, as the responder's client sends it.
+ *
+ * @param {{key?: string, stars?: number}} [options] - Card key and friendship stars.
+ * @returns {object} The JSON body.
+ */
+function fastBody({ key = "SERIE-A1 _ W002_classic", stars = 3 } = {}) {
+  return {
+    uuid: RESPONDER,
+    auth_code: AUTH_CODE,
+    trade_id: "trade-id",
+    action: "fast",
+    friendship_stars: stars,
+    card: {
+      key,
+      card_id: "SERIE-A1 / W002",
+      style: "classic",
+      set: "A1",
+      rarity: 3,
+      name: "Skeleton",
+    },
+  };
+}
+
+/**
+ * Calls the fast answer route the way the game does.
+ *
+ * @param {object} db - Fake database.
+ * @param {object} body - Request body.
+ * @returns {Promise<{status: number, body: object}>} The route result.
+ */
+function answerFast(db, body) {
+  return handleTradeRequest(
+    new Request("https://worker.test/trades/respond", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+    db,
+    "/trades/respond"
+  );
+}
+
+test("the wanted key stays opaque but is bounded", () => {
+  assert.equal(readWantedCardKey("  SERIE-A1 _ W002_classic  "), "SERIE-A1 _ W002_classic");
+  assert.equal(readWantedCardKey(""), null);
+  assert.equal(readWantedCardKey("   "), null);
+  assert.equal(readWantedCardKey(42), null);
+  assert.equal(readWantedCardKey("x".repeat(121)), null);
+  assert.equal(readWantedCardKey("SERIE\u0000A1"), null);
+});
+
+test("a fast answer accepts the trade at once when the save holds the card twice", async () => {
+  const { db, writes } = fastDb({
+    save: saveBlob([{ key: "SERIE-A1 _ W002_classic", quantity: 2 }]),
+  });
+  const result = await answerFast(db, fastBody());
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "accepted");
+  assert.equal(result.body.fast, true);
+  const update = writes.find((write) => /SET status = 'accepted'/.test(write.sql));
+  assert.ok(update, "the trade must be accepted in one statement");
+  assert.match(update.sql, /fast_accepted_at = datetime\('now'\)/);
+  assert.equal(update.values[0], "SERIE-A1 _ W002_classic");
+});
+
+test("a fast answer is refused when the save holds a single copy", async () => {
+  const { db, writes } = fastDb({
+    save: saveBlob([{ key: "SERIE-A1 _ W002_classic", quantity: 1 }]),
+  });
+  const result = await answerFast(db, fastBody());
+  assert.equal(result.status, 409);
+  assert.equal(result.body.code, "wantedUnavailable");
+  assert.equal(writes.length, 0);
+});
+
+test("a fast answer is refused without an online save, or with an unreadable one", async () => {
+  const noSave = await answerFast(fastDb().db, fastBody());
+  assert.equal(noSave.status, 409);
+  assert.equal(noSave.body.code, "wantedUnavailable");
+
+  const unreadable = await answerFast(
+    fastDb({ save: "bm90IGEgZGVmbGF0ZSBzdHJlYW0=" }).db,
+    fastBody()
+  );
+  assert.equal(unreadable.status, 422);
+  assert.equal(unreadable.body.code, "invalidSave");
+});
+
+test("a fast answer only accepts the card the initiator asked for", async () => {
+  const { db } = fastDb({
+    save: saveBlob([{ key: "SERIE-A1 _ W003_classic", quantity: 4 }]),
+  });
+  const result = await answerFast(db, fastBody({ key: "SERIE-A1 _ W003_classic" }));
+  assert.equal(result.status, 400);
+  assert.equal(result.body.code, "wantedMismatch");
+});
+
+test("a fast answer needs a request that named a card", async () => {
+  const { db } = fastDb({
+    wanted: null,
+    save: saveBlob([{ key: "SERIE-A1 _ W002_classic", quantity: 2 }]),
+  });
+  const result = await answerFast(db, fastBody());
+  assert.equal(result.status, 400);
+  assert.equal(result.body.code, "noWantedCard");
+});
+
+test("a fast answer on a closed trade changes nothing", async () => {
+  const { db, writes } = fastDb({
+    status: "declined",
+    save: saveBlob([{ key: "SERIE-A1 _ W002_classic", quantity: 2 }]),
+  });
+  const result = await answerFast(db, fastBody());
+  assert.equal(result.status, 409);
+  assert.equal(writes.length, 0);
 });
 
 test("the missing-cards route authenticates the caller before reading any save", async () => {

@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS trades (
   initiator_card_json TEXT NOT NULL,
   responder_card_key TEXT,
   responder_card_json TEXT,
+  -- Card the initiator asked for (`POST /trades`, `wanted_card_key`), or NULL for a plain request.
+  -- The responder can confirm it with `POST /trades/respond { action: "fast" }`, which the worker
+  -- checks against their newest online save (two copies at least) before accepting at once.
+  wanted_card_key TEXT,
+  -- Moment the responder confirmed that exact card instead of choosing one (`fast` action).
+  fast_accepted_at TEXT,
   -- Cost of ONE side: 5 Ender Eyes for rarity 6, one per rarity below, + rarity² Sparks.
   sparks_cost INTEGER NOT NULL CHECK (sparks_cost > 0),
   ender_eyes_cost INTEGER NOT NULL CHECK (ender_eyes_cost BETWEEN 1 AND 5),
