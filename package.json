@@ -11,6 +11,7 @@
     "test:live": "node test/live/worker.live.mjs",
     "test:live:cycle": "node test/live/delete-cycle.live.mjs",
     "test:live:picks": "node test/live/friendpicks.live.mjs",
+    "test:live:fast": "node test/live/fast-trade.live.mjs",
     "db:init": "npx wrangler d1 execute minecard-db --file=./schema.sql --remote",
     "db:init:local": "npx wrangler d1 execute minecard-db --file=./schema.sql --local"
   }

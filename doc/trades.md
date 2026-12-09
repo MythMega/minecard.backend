@@ -326,6 +326,22 @@ npx wrangler deploy
 Les deux scripts conservent les échanges existants : `03` ne crée que ce qui
 manque, et `11` recopie chaque ligne avant de reposer les index.
 
+## Tests live (trade rapide)
+
+Le scénario complet tourne contre un worker déployé, sur la base jetable par défaut :
+
+```bash
+node test/live/fast-trade.live.mjs --url=https://minecard-backend.jordanmorindev.workers.dev
+# ou : npm run test:live:fast
+```
+
+Il crée trois comptes `TESTUSERBDD <run> …`, puis vérifie chaque cas : carte demandée
+invalide, tiers et initiateur refusés, absence de sauvegarde, un seul exemplaire, sauvegarde
+plus récente qui ne compte pas, mauvaise carte, sauvegarde illisible, échange sans carte
+demandée, rejeu sur un échange clos, récupération des deux côtés, repli sur la
+contre-proposition classique, quantités de `POST /trades/missing`. Rien n'est supprimé : le
+nettoyage est `sql/schema/admin/clean_testuserbdd_accounts.sql`.
+
 ## Notes de conception
 
 - **Pas de clé étrangère** vers `users` dans `trades` : un trade peut survivre à
