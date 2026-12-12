@@ -54,6 +54,7 @@ function recapDb() {
   const users = new Map();
   const recaps = new Map();
   const community = new Map();
+  const openings = [];
   const keyOf = (year, uuid) => `${year}:${uuid}`;
 
   const db = {
@@ -74,6 +75,14 @@ function recapDb() {
                 const row = community.get(values[0]);
                 return row ? { ...row } : null;
               }
+              if (/SELECT COUNT\(\*\) AS total[\s\S]*FROM booster_openings/.test(sql)) {
+                const [from, to] = values;
+                return {
+                  total: openings.filter(
+                    (row) => row.opened_at >= from && row.opened_at < to && row.godpack === 1
+                  ).length,
+                };
+              }
               if (/SELECT year FROM yearlyrecap_user WHERE uuid = \?/.test(sql)) {
                 const uuid = values[0];
                 const years = [...recaps.values()]
@@ -85,6 +94,19 @@ function recapDb() {
               return null;
             },
             async all() {
+              if (
+                /SELECT set_id AS key, COUNT\(\*\) AS total[\s\S]*FROM booster_openings/.test(sql)
+              ) {
+                const [from, to] = values;
+                const groups = new Map();
+                openings.forEach((row) => {
+                  if (row.opened_at < from || row.opened_at >= to) return;
+                  groups.set(row.set_id, (groups.get(row.set_id) ?? 0) + 1);
+                });
+                return {
+                  results: [...groups.entries()].map(([key, total]) => ({ key, total })),
+                };
+              }
               if (/SELECT year FROM yearlyrecap_user WHERE uuid = \?/.test(sql)) {
                 const uuid = values[0];
                 return {
@@ -131,7 +153,7 @@ function recapDb() {
     },
   };
 
-  return { db, users, recaps, community };
+  return { db, users, recaps, community, openings };
 }
 
 /**
@@ -515,7 +537,11 @@ test("the admin publication stores the offset and the read never adds it again",
   });
   assert.equal(computed.status, 200, JSON.stringify(computed.body));
   // The fake database dates nothing, so the answer is only the offset. A2 is 0: no key is created.
-  assert.deepEqual(computed.body.recap.boosters, { total: 1123, bySet: { A1: 1123 } });
+  assert.deepEqual(computed.body.recap.boosters, {
+    total: 1123,
+    bySet: { A1: 1123 },
+    godpacks: 0,
+  });
 
   // The offset is stored WITH the publication, and a later read adds nothing on top of it.
   const stored = JSON.parse(community.get(2026).payload);
@@ -523,5 +549,32 @@ test("the admin publication stores the offset and the read never adds it again",
   assert.deepEqual(stored.boosters.bySet, { A1: 1123 });
 
   const read = await call(db, "/yearlyrecap?year=2026");
-  assert.deepEqual(read.body.recap.boosters, { total: 1123, bySet: { A1: 1123 } });
+  assert.deepEqual(read.body.recap.boosters, {
+    total: 1123,
+    bySet: { A1: 1123 },
+    godpacks: 0,
+  });
+});
+test("the community computation counts the godpacks opened in the period", async () => {
+  const { db, openings } = recapDb();
+  openings.push(
+    { set_id: "A1", godpack: 0, opened_at: "2026-03-01 10:00:00" },
+    { set_id: "A1", godpack: 1, opened_at: "2026-03-02 10:00:00" },
+    { set_id: "A2", godpack: 1, opened_at: "2026-04-02 10:00:00" },
+    // Another year is another row: the 2026 total must not see it.
+    { set_id: "A2", godpack: 1, opened_at: "2027-01-02 10:00:00" }
+  );
+
+  const computed = await call(db, "/admin/yearlyrecap?year=2026", {
+    method: "POST",
+    headers: { "x-admin-key": ADMIN_KEY },
+    adminKey: ADMIN_KEY,
+  });
+  assert.equal(computed.status, 200, JSON.stringify(computed.body));
+  // The godpack count is a part of the booster total, never added to it.
+  assert.equal(computed.body.recap.boosters.godpacks, 2);
+  assert.ok(computed.body.recap.boosters.total >= 3);
+
+  const read = await call(db, "/yearlyrecap?year=2026");
+  assert.equal(read.body.recap.boosters.godpacks, 2);
 });

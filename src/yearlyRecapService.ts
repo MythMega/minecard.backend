@@ -29,7 +29,8 @@
  *   - users: accounts created before the end of the period, and the ones created inside it;
  *   - trades: COMPLETED trades whose closing date falls inside the period, per rarity;
  *   - likes: `like_daily_target` rows written inside the period (one per like sent);
- *   - boosters: `booster_openings` uploaded inside the period, per extension;
+ *   - boosters: `booster_openings` uploaded inside the period, per extension, plus the number
+ *     of those packs that were godpacks (`godpack = 1`);
  *   - friend picks: `booster_picks` taken inside the period, per rarity.
  *
  *   The blocked-mined total has no dated server-side row (`cards.block_mined` is a lifetime
@@ -167,7 +168,7 @@ export interface YearlyRecapPayload {
   users: { total: number; new: number };
   trades: { total: number; byRarity: Record<string, number> };
   likes: { sent: number };
-  boosters: { total: number; bySet: Record<string, number> };
+  boosters: { total: number; bySet: Record<string, number>; godpacks: number };
   friendPicks: { total: number; byRarity: Record<string, number> };
 }
 
@@ -363,7 +364,11 @@ export function applyRecapOffsets(recap: YearlyRecapPayload): YearlyRecapPayload
   });
   if (!changed) return recap;
 
-  return { ...recap, boosters: { total: sumGroups(bySet), bySet } };
+  // Spreading the recorded block keeps the other booster fields of the publication.
+  return {
+    ...recap,
+    boosters: { ...(recorded ?? {}), total: sumGroups(bySet), bySet },
+  };
 }
 
 /**
@@ -414,6 +419,15 @@ export async function computeYearlyRecap(
     )
     .bind(from, to)
     .all<GroupRow>();
+  const godpacks = await db
+    .prepare(
+      `SELECT COUNT(*) AS total
+         FROM booster_openings
+        WHERE opened_at >= ? AND opened_at < ?
+          AND godpack = 1`
+    )
+    .bind(from, to)
+    .first<CountRow>();
   const picks = await db
     .prepare(
       `SELECT card_rarity AS key, COUNT(*) AS total
@@ -438,7 +452,11 @@ export async function computeYearlyRecap(
     },
     trades: { total: sumGroups(tradesByRarity), byRarity: tradesByRarity },
     likes: { sent: Math.max(0, Math.trunc(Number(likes?.total) || 0)) },
-    boosters: { total: sumGroups(boostersBySet), bySet: boostersBySet },
+    boosters: {
+      total: sumGroups(boostersBySet),
+      bySet: boostersBySet,
+      godpacks: Math.max(0, Math.trunc(Number(godpacks?.total) || 0)),
+    },
     friendPicks: { total: sumGroups(picksByRarity), byRarity: picksByRarity },
   };
 }
@@ -548,6 +566,7 @@ async function writeRecap(request: Request, context: YearlyRecapContext): Promis
     console.log(
       `Yearly recap ${year}: ${recap.users.total} users, ${recap.trades.total} trades, ` +
         `${recap.boosters.total} boosters (${computed.boosters.total} recorded), ` +
+        `${recap.boosters.godpacks} godpacks, ` +
         `${recap.friendPicks.total} friend picks.`
     );
     return jsonResponse({ recap }, 200);
