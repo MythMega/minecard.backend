@@ -15,22 +15,23 @@
 --   the old values, so `POST /cards` refused the WHOLE card of a player who wore one of the new
 --   ones, even though the payload validator of the worker accepts it.
 --
---   SQLite cannot alter a CHECK constraint: the table is rebuilt once, exactly like
---   `11-trade-rarity-6.sql` does for `trades`. Every row is copied as is, then the two indexes of
---   the table are recreated: the one of `01-create.sql`, and the partial unique one of
---   `18-deleted-user-cards.sql` (which replaced the plain unique index of `10-username-unique.sql`).
+--   SQLite cannot alter a CHECK constraint: the table is rebuilt, like `11-trade-rarity-6.sql`
+--   does for `trades`. Every row is copied as is, then the two indexes of the table are recreated:
+--   the one of `01-create.sql`, and the partial unique one of `18-deleted-user-cards.sql` (which
+--   replaced the plain unique index of `10-username-unique.sql`).
 --
--- IDEMPOTENT
---   Running it again after it completed is safe: it recreates the same table and copies the same
---   rows. Running it while a previous run stopped halfway leaves a `cards_legacy` table that must be
---   inspected by hand, since the rename would then collide.
+-- NO BEGIN / COMMIT
+--   `wrangler d1 execute` refuses `BEGIN TRANSACTION` (and `SAVEPOINT`) in a file: the statements
+--   of the file go through Durable Object storage, which owns the rollback. The rebuild is
+--   therefore ORDERED so that a stopped run never leaves the database without a `cards` table: the
+--   copy lands in `cards_next` first, and `cards` is only dropped once the copy is complete.
+--
+--   Running the file again after it completed is safe: it rebuilds the same table from the same
+--   rows. After a run that stopped halfway, look at `cards_next` before running it again, since the
+--   first statement would collide with the table left behind.
 -- =============================================================================
 
-BEGIN TRANSACTION;
-
-ALTER TABLE cards RENAME TO cards_legacy;
-
-CREATE TABLE cards (
+CREATE TABLE cards_next (
   uuid TEXT PRIMARY KEY,
   username TEXT NOT NULL,
   background_card_id TEXT NOT NULL,
@@ -68,7 +69,7 @@ CREATE TABLE cards (
 
 -- Named columns on both sides: the physical order of `02-update-card-fields.sql` is not the one of
 -- the table above, and a positional copy would put a colour in a counter.
-INSERT INTO cards (
+INSERT INTO cards_next (
   uuid, username, background_card_id, profile_picture_id, title_id, card_color_id,
   username_color_id, location_id, open_booster, different_cards, date_first_card, level,
   block_mined, picks, points, updated_at, card_layout, profile_icon_size, profile_icon_align,
@@ -79,10 +80,12 @@ SELECT
   username_color_id, location_id, open_booster, different_cards, date_first_card, level,
   block_mined, picks, points, updated_at, card_layout, profile_icon_size, profile_icon_align,
   profile_icon_shape, card_rarity, title_color_id
-FROM cards_legacy;
+FROM cards;
 
--- The old indexes go with the old table: they are recreated below on the new one.
-DROP TABLE cards_legacy;
+-- Every row is copied: the swap only happens now. The two indexes of the old table go with it.
+DROP TABLE cards;
+
+ALTER TABLE cards_next RENAME TO cards;
 
 CREATE INDEX IF NOT EXISTS idx_cards_username ON cards(username);
 
@@ -91,8 +94,6 @@ CREATE INDEX IF NOT EXISTS idx_cards_username ON cards(username);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_cards_username_unique
   ON cards(username COLLATE NOCASE)
   WHERE username <> 'deleted_user';
-
-COMMIT;
 
 -- Verify: the silhouettes the published cards wear right now.
 SELECT profile_icon_shape, COUNT(*) AS accounts
