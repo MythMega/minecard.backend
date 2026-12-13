@@ -1,20 +1,21 @@
-import { handleAccountRequest } from "./accountService";
-import { handleAdminRequest } from "./adminService";
-import { getCardsByUuids, UpsertCardInput, upsertCard } from "./cardService";
+import { handleAccountRequest } from "./accountService.ts";
+import { handleAdminRequest } from "./adminService.ts";
+import { getCardsByUuids, upsertCard } from "./cardService.ts";
+import type { UpsertCardInput } from "./cardService.ts";
 import {
   normalizeBinderCode,
   normalizeFavoriteList,
   readFavoritesByUuids,
-} from "./favoriteService";
-import { handleLikesRequest } from "./likeService";
-import { handleLookupRequest } from "./lookupService";
-import { handleSaveRequest } from "./saveService";
-import { handlePickRequest } from "./pickService";
-import { handleReportRequest } from "./reportService";
-import { handleTimeRequest } from "./timeService";
-import { handleTradeRequest } from "./tradeService";
-import { handleYearlyRecapRequest } from "./yearlyRecapService";
-import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService";
+} from "./favoriteService.ts";
+import { handleLikesRequest } from "./likeService.ts";
+import { handleLookupRequest } from "./lookupService.ts";
+import { handleSaveRequest } from "./saveService.ts";
+import { handlePickRequest } from "./pickService.ts";
+import { handleReportRequest } from "./reportService.ts";
+import { handleTimeRequest } from "./timeService.ts";
+import { handleTradeRequest } from "./tradeService.ts";
+import { handleYearlyRecapRequest } from "./yearlyRecapService.ts";
+import { normalizeWishlist, readWishlistsByUuids } from "./wishlistService.ts";
 
 export interface Env {
   DB: D1Database;
@@ -65,12 +66,22 @@ const PROFILE_ICON_SIZES = new Set([
   "veryLarge",
   "huge",
 ]);
-const PROFILE_ICON_ALIGNS = new Set(["top", "left", "center", "right", "bottom"]);
-const PROFILE_ICON_SHAPES = new Set(["normal", "round"]);
+const PROFILE_ICON_ALIGNS = new Set([
+  "top",
+  "left",
+  "center",
+  "right",
+  "bottom",
+  "topLeft",
+  "topRight",
+  "bottomLeft",
+  "bottomRight",
+]);
+const PROFILE_ICON_SHAPES = new Set(["normal", "round", "hexagon", "heart"]);
 const MIN_CARD_RARITY = 1;
 const MAX_CARD_RARITY = 6;
 
-function validateUpsertCardPayload(
+export function validateUpsertCardPayload(
   body: unknown
 ): { ok: true; data: UpsertCardInput } | { ok: false; error: string } {
   if (!body || typeof body !== "object") {

@@ -18,7 +18,7 @@ L'authentification d'écriture repose uniquement sur le couple `uuid` + `auth_co
    - Tous les identifiants (`uuid`, `*_id`), `auth_code`, `username` et `date_first_card` sont des `string` non vides.
    - Les statistiques (`open_booster`, `different_cards`, `level`, `block_mined`, `picks`, `points`) sont des `number` entiers `>= 0`.
    - `card_rarity` est un entier de `1` (Commune) à `6` (Unique).
-   - La présentation de la carte est répartie dans des champs explicites : `card_layout` (`classic` ou `fullart`), `profile_icon_size` (`tiny`, `verySmall`, `small`, `normal`, `large`, `veryLarge`, `huge`), `profile_icon_align` (`top`, `left`, `center`, `right`, `bottom`), `profile_icon_shape` (`normal`, `round`) et `title_color_id` (identifiant de couleur ou `auto`).
+   - La présentation de la carte est répartie dans des champs explicites : `card_layout` (`classic` ou `fullart`), `profile_icon_size` (`tiny`, `verySmall`, `small`, `normal`, `large`, `veryLarge`, `huge`), `profile_icon_align` (`top`, `left`, `center`, `right`, `bottom`, `topLeft`, `topRight`, `bottomLeft`, `bottomRight`), `profile_icon_shape` (`normal`, `round`, `hexagon`, `heart`) et `title_color_id` (identifiant de couleur ou `auto`).
 3. **CORS** : activé (`Access-Control-Allow-Origin: *`, méthodes `GET, POST, PUT, OPTIONS`, header `Content-Type`).
 
 ---
