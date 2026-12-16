@@ -176,8 +176,9 @@ test("the upload stores one row per opening, keyed by the account and the code",
 
   const writes = openingWrites(db.statements);
   assert.equal(writes.length, 2);
-  // The conflict clause is what makes the client's repeated uploads harmless.
-  assert.match(writes[0].sql, /ON CONFLICT\(uuid, code\) DO UPDATE/);
+  // The conflict clause is what makes the client's repeated uploads harmless, and what tells a
+  // really new opening (counted in `booster_opened_stats`) from a repeated one.
+  assert.match(writes[0].sql, /ON CONFLICT\(uuid, code\) DO NOTHING/);
   assert.deepEqual(writes[0].values, [
     UUID,
     "code-a",
@@ -189,6 +190,17 @@ test("the upload stores one row per opening, keyed by the account and the code",
   ]);
   // A legacy upload keeps its card, with no rarity to trust later.
   assert.deepEqual(writes[1].values[5], JSON.stringify([{ key: "A2_1", rarity: null }]));
+
+  // Every new opening increments the yearly row of its extension, godpack included.
+  const counters = db.statements.filter((statement) =>
+    /INSERT INTO booster_opened_stats/.test(statement.sql)
+  );
+  assert.equal(counters.length, 2);
+  const firstYear = new Date(firstOpenedAt).getUTCFullYear();
+  const secondYear = new Date(hoursAgo(2)).getUTCFullYear();
+  assert.deepEqual(counters[0].values, [firstYear, "A1", 0]);
+  assert.deepEqual(counters[1].values, [secondYear, "A2", 1]);
+  assert.match(counters[0].sql, /ON CONFLICT\(year, set_id\) DO UPDATE/);
 
   const trim = db.statements.find((statement) => /DELETE FROM booster_openings/.test(statement.sql));
   assert.ok(trim, "the account must be trimmed to its newest openings");

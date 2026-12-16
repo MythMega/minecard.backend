@@ -20,26 +20,28 @@
  *   previous recap: the source rows keep their dates, so a recomputation stays exact.
  *
  * PERIOD
- *   January 1st up to the start day of the recap window (December 6 by default). It can be
- *   overridden with `?from=YYYY-MM-DD&until=YYYY-MM-DD`, which is what
- *   `tools/yearly_recap.bat` passes when the window of `settings/config.json` changes. The end day
+ *   The whole calendar year: January 1st up to January 1st of the next year (end exclusive), so
+ *   December 31st is included. It can be overridden with
+ *   `?from=YYYY-MM-DD&until=YYYY-MM-DD`, which is what `tools/yearly_recap.bat` passes. The end day
  *   is exclusive, like every `created_at < …` comparison of the worker.
  *
  * WHAT IS COUNTED
  *   - users: accounts created before the end of the period, and the ones created inside it;
  *   - trades: COMPLETED trades whose closing date falls inside the period, per rarity;
  *   - likes: `like_daily_target` rows written inside the period (one per like sent);
- *   - boosters: `booster_openings` uploaded inside the period, per extension, plus the number
- *     of those packs that were godpacks (`godpack = 1`);
+ *   - boosters: `booster_opened_stats` for the year (one row per year and extension, incremented
+ *     when an opening is uploaded - see `src/pickService.ts`), plus the historical offset of
+ *     `yearlyRecapOffsets.json`; a custom period that is not the full year falls back to
+ *     `booster_openings` inside that period;
  *   - friend picks: `booster_picks` taken inside the period, per rarity.
  *
  *   The blocked-mined total has no dated server-side row (`cards.block_mined` is a lifetime
  *   counter), so it is deliberately left out instead of printing a misleading lifetime number.
  *
  * OFFSETS
- *   `booster_openings` only exists since the database was introduced: the packs opened before it
+ *   The recorded totals only exist since the database was introduced: the packs opened before it
  *   are missing from every total. `yearlyRecapOffsets.json` carries that debt per recap year and
- *   per extension (the launch year 2026 has A1: 1123, A2: 0), and it is added by the ADMIN
+ *   per extension, and it is added by the ADMIN
  *   computation only - the `POST /admin/yearlyrecap` that `tools/yearly_recap.bat` sends. The
  *   published row therefore already contains it, and the public `GET` serves the row untouched.
  *
@@ -144,8 +146,8 @@ export function canShareRecapYear(year: number, nowMs: number): boolean {
 /** Default first day of the covered period. */
 const DEFAULT_START_MONTH_DAY = "01-01";
 
-/** Default first day AFTER the covered period (the recap window opens on December 6). */
-const DEFAULT_END_MONTH_DAY = "12-06";
+/** Default first day AFTER the covered period: January 1st of the next year. */
+const DEFAULT_END_MONTH_DAY = "01-01";
 
 /** CORS headers of the public read. The admin write is called from a terminal. */
 const PUBLIC_HEADERS: Record<string, string> = {
@@ -290,12 +292,12 @@ function readYear(value: string | null): number | null {
  * Builds the default period of one year.
  *
  * @param {number} year - Recap year.
- * @returns {RecapPeriod} January 1st to December 6 (exclusive), by default.
+ * @returns {RecapPeriod} January 1st to January 1st of the next year (end exclusive), by default.
  */
 function defaultPeriod(year: number): RecapPeriod {
   return {
     from: `${year}-${DEFAULT_START_MONTH_DAY}`,
-    to: `${year}-${DEFAULT_END_MONTH_DAY}`,
+    to: `${year + 1}-${DEFAULT_END_MONTH_DAY}`,
   };
 }
 
@@ -410,24 +412,48 @@ export async function computeYearlyRecap(
     .prepare("SELECT COUNT(*) AS total FROM like_daily_target WHERE created_at >= ? AND created_at < ?")
     .bind(from, to)
     .first<CountRow>();
-  const boosters = await db
-    .prepare(
-      `SELECT set_id AS key, COUNT(*) AS total
-         FROM booster_openings
-        WHERE opened_at >= ? AND opened_at < ?
-        GROUP BY set_id`
-    )
-    .bind(from, to)
-    .all<GroupRow>();
-  const godpacks = await db
-    .prepare(
-      `SELECT COUNT(*) AS total
-         FROM booster_openings
-        WHERE opened_at >= ? AND opened_at < ?
-          AND godpack = 1`
-    )
-    .bind(from, to)
-    .first<CountRow>();
+  // A full calendar year is read from the yearly counters, which keep every opening even after
+  // `booster_openings` trimmed an account to its ten newest packs. A custom period cannot be
+  // sliced out of yearly rows, so it falls back to the dated openings of the period.
+  const fullYear =
+    period.from === `${year}-${DEFAULT_START_MONTH_DAY}` &&
+    period.to === `${year + 1}-${DEFAULT_END_MONTH_DAY}`;
+  const boosters = fullYear
+    ? await db
+        .prepare(
+          `SELECT set_id AS key, opened AS total
+             FROM booster_opened_stats
+            WHERE year = ?`
+        )
+        .bind(year)
+        .all<GroupRow>()
+    : await db
+        .prepare(
+          `SELECT set_id AS key, COUNT(*) AS total
+             FROM booster_openings
+            WHERE opened_at >= ? AND opened_at < ?
+            GROUP BY set_id`
+        )
+        .bind(from, to)
+        .all<GroupRow>();
+  const godpacks = fullYear
+    ? await db
+        .prepare(
+          `SELECT COALESCE(SUM(godpacks), 0) AS total
+             FROM booster_opened_stats
+            WHERE year = ?`
+        )
+        .bind(year)
+        .first<CountRow>()
+    : await db
+        .prepare(
+          `SELECT COUNT(*) AS total
+             FROM booster_openings
+            WHERE opened_at >= ? AND opened_at < ?
+              AND godpack = 1`
+        )
+        .bind(from, to)
+        .first<CountRow>();
   const picks = await db
     .prepare(
       `SELECT card_rarity AS key, COUNT(*) AS total

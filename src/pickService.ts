@@ -357,11 +357,13 @@ function parseCards(value: unknown): string[] {
 }
 
 /**
- * Stores the openings of one upload and trims the account to its newest ones.
+ * Stores the openings of one upload, counts the new ones per year and extension, and trims the
+ * account to its newest ones.
  *
- * `ON CONFLICT` makes the upload idempotent: the client sends its last ten
- * openings after every opening (and once at boot), so the same pack necessarily
- * arrives several times.
+ * The insert uses `DO NOTHING` so a repeated upload (the client sends its last ten openings after
+ * every opening and once at boot) is recognized as already stored: only a really new opening
+ * increments `booster_opened_stats`. An existing row is refreshed in place without counting it
+ * again. The trim then only deletes rows from `booster_openings`; the yearly counter keeps them.
  *
  * @param {D1Database} db - D1 binding.
  * @param {string} uuid - Player UUID.
@@ -374,29 +376,46 @@ async function insertOpenings(
   openings: SentOpening[]
 ): Promise<void> {
   for (const opening of openings) {
-    await db
+    const godpack = opening.godpack ? 1 : 0;
+    const cards = JSON.stringify(opening.cards);
+    const inserted = await db
       .prepare(
         `INSERT INTO booster_openings (uuid, code, set_id, opened_at, godpack, cards)
          VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(uuid, code) DO UPDATE SET
-           set_id = excluded.set_id,
-           opened_at = excluded.opened_at,
-           godpack = excluded.godpack,
-           cards = excluded.cards`
+         ON CONFLICT(uuid, code) DO NOTHING`
       )
-      .bind(
-        uuid,
-        opening.code,
-        opening.setId,
-        opening.openedAt,
-        opening.godpack ? 1 : 0,
-        JSON.stringify(opening.cards)
+      .bind(uuid, opening.code, opening.setId, opening.openedAt, godpack, cards)
+      .run();
+
+    if ((inserted?.meta?.changes ?? 0) > 0) {
+      const year = new Date(opening.openedAt).getUTCFullYear();
+      await db
+        .prepare(
+          `INSERT INTO booster_opened_stats (year, set_id, opened, godpacks, updated_at)
+           VALUES (?, ?, 1, ?, datetime('now'))
+           ON CONFLICT(year, set_id) DO UPDATE SET
+             opened = opened + 1,
+             godpacks = godpacks + excluded.godpacks,
+             updated_at = datetime('now')`
+        )
+        .bind(year, opening.setId, godpack)
+        .run();
+      continue;
+    }
+
+    await db
+      .prepare(
+        `UPDATE booster_openings
+            SET set_id = ?, opened_at = ?, godpack = ?, cards = ?
+          WHERE uuid = ? AND code = ?`
       )
+      .bind(opening.setId, opening.openedAt, godpack, cards, uuid, opening.code)
       .run();
   }
 
   // Kept per account: the feature never reads further than the ten newest, and a
-  // player opening packs for months must not grow a table nobody reads.
+  // player opening packs for months must not grow a table nobody reads. The yearly
+  // counters of `booster_opened_stats` keep the total of every deleted opening.
   await db
     .prepare(
       `DELETE FROM booster_openings
