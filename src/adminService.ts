@@ -458,6 +458,50 @@ async function decodeUpload(bytes: ArrayBuffer): Promise<string | null> {
 }
 
 /**
+ * `GET /admin/saves/latest` - the newest save of every account, with its content.
+ *
+ * The `saves` table keeps up to five uploads per account; this route returns only the row with
+ * the highest `id` for each `uuid`, which is the last save uploaded by that player. It is meant
+ * for the offline statistics tool (`tools/save_stats.bat` of the game repository), never for a
+ * page: the response carries private saves and PHP is deliberately without CORS headers.
+ *
+ * @param {D1Database} db - D1 binding.
+ * @returns {Promise<Response>} The latest saves, or an error.
+ */
+async function exportLatestSaves(db: D1Database): Promise<Response> {
+  try {
+    const result = await db
+      .prepare(
+        `SELECT s.uuid AS uuid, s.save_blob AS save, s.created_at AS saved_at
+           FROM saves s
+           JOIN (
+             SELECT uuid, MAX(id) AS id
+               FROM saves
+              GROUP BY uuid
+           ) latest ON latest.id = s.id
+          ORDER BY s.uuid`
+      )
+      .all<{ uuid: string; save: string; saved_at: string }>();
+    const saves = (result.results ?? []).map((row) => ({
+      uuid: row.uuid,
+      saved_at: row.saved_at,
+      save: row.save,
+    }));
+    return jsonResponse(
+      {
+        exported_at: new Date().toISOString(),
+        count: saves.length,
+        saves,
+      },
+      200
+    );
+  } catch (error) {
+    console.error("Latest saves read failed:", error);
+    return jsonResponse({ error: "La table 'saves' est introuvable." }, 500);
+  }
+}
+
+/**
  * `POST /admin/restore` - rewrites the whole database from an exported file.
  *
  * @param {Request} request - Incoming request.
@@ -550,6 +594,13 @@ export async function handleAdminRequest(
       return jsonResponse({ error: "Méthode non autorisée." }, 405);
     }
     return exportBackup(context.db);
+  }
+
+  if (path === "/admin/saves/latest") {
+    if (request.method !== "GET") {
+      return jsonResponse({ error: "Méthode non autorisée." }, 405);
+    }
+    return exportLatestSaves(context.db);
   }
 
   if (path === "/admin/restore") {
