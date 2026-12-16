@@ -43,13 +43,17 @@ export const BACKUP_FORMAT = "minecards-backup";
 export const BACKUP_VERSION = 1;
 
 /**
- * Tables of the schema, in the order a restore inserts them: `likes`, `cards`, `saves`, `favorite`
- * and `like_daily_target` point at `users` through a foreign key, so the parent goes first.
+ * Tables of the schema, in the order a restore inserts them: `likes`, `cards`, `saves`, `favorite`,
+ * `like_daily_target`, `booster_openings` and `booster_picks` point at `users` through a foreign
+ * key, so the parent goes first.
  *
  * `favorite` carries the pinned cards and trophies of every trainer card: leaving it out of a
  * restore would keep rows of the previous database that no longer have an account. `likes` holds
  * the counters and the Spark bonus, `like_daily_target` the likes already given today: leaving
- * them out would reset what a restore is supposed to bring back.
+ * them out would reset what a restore is supposed to bring back. `booster_openings` and
+ * `booster_picks` hold the friend picks, and `booster_opened_stats` the yearly booster counters
+ * read by the recap: leaving any of them out of a restore would keep rows from before the restore
+ * or lose openings and picks the database still describes.
  */
 const BACKUP_TABLES = [
   "users",
@@ -63,6 +67,9 @@ const BACKUP_TABLES = [
   "favorite",
   "wishlist",
   "like_daily_target",
+  "booster_openings",
+  "booster_picks",
+  "booster_opened_stats",
 ] as const;
 
 /**
@@ -70,7 +77,9 @@ const BACKUP_TABLES = [
  *
  * `favorite`, `likes` and `like_daily_target` arrived after the first backups were in circulation:
  * a dump written before them simply has nothing to restore for those tables, and refusing it would
- * lose the data the operator still wants back. Such a dump empties them, like any restore.
+ * lose the data the operator still wants back. The friend-pick tables and the yearly booster
+ * counters arrived later still and follow the same rule. Such a dump empties them, like any
+ * restore.
  */
 const OPTIONAL_BACKUP_TABLES: ReadonlySet<string> = new Set([
   "yearlyrecap",
@@ -80,6 +89,9 @@ const OPTIONAL_BACKUP_TABLES: ReadonlySet<string> = new Set([
   "wishlist",
   "likes",
   "like_daily_target",
+  "booster_openings",
+  "booster_picks",
+  "booster_opened_stats",
 ]);
 
 /** Order that empties the database: children first, parents last. */

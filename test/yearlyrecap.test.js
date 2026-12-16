@@ -18,6 +18,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   canShareRecapYear,
@@ -32,6 +33,13 @@ const OTHER = "211d06bb-6cb7-492a-9d55-10a3d58d2885";
 const AUTH_CODE = "AUTH123456789012";
 const OTHER_AUTH = "OTHER12345678901";
 const ADMIN_KEY = "test-admin-key";
+// The launch-year offset is configuration: read it so these tests follow `src/yearlyRecapOffsets.json`.
+const OFFSETS = JSON.parse(
+  readFileSync(new URL("../src/yearlyRecapOffsets.json", import.meta.url), "utf8")
+)["2026"].boostersBySet;
+const OFFSET_A1 = OFFSETS.A1;
+const OFFSET_A2 = OFFSETS.A2;
+const OFFSET_TOTAL = OFFSET_A1 + OFFSET_A2;
 
 /**
  * An instant inside the 2026 window (December 20th), used by every share test.
@@ -56,6 +64,8 @@ function recapDb() {
   const community = new Map();
   const openings = [];
   const stats = [];
+  // Sum of `cards.points`, the lifetime points value shown on the profile cards.
+  const cards = { points: 0 };
   const keyOf = (year, uuid) => `${year}:${uuid}`;
 
   const db = {
@@ -71,6 +81,13 @@ function recapDb() {
               if (/SELECT year, uuid, generated_at, payload FROM yearlyrecap_user/.test(sql)) {
                 const row = recaps.get(keyOf(values[0], values[1]));
                 return row ? { ...row } : null;
+              }
+              if (/SELECT COALESCE\(SUM\(points\), 0\) AS total FROM cards/.test(sql)) {
+                return { total: cards.points };
+              }
+              if (/SELECT payload FROM yearlyrecap WHERE year = \?/.test(sql)) {
+                const row = community.get(values[0]);
+                return row?.payload ? { payload: row.payload } : null;
               }
               if (/SELECT year, period_from, period_to, generated_at, payload FROM yearlyrecap WHERE year = \?/.test(sql)) {
                 const row = community.get(values[0]);
@@ -170,7 +187,7 @@ function recapDb() {
     },
   };
 
-  return { db, users, recaps, community, openings, stats };
+  return { db, users, recaps, community, openings, stats, cards };
 }
 
 /**
@@ -555,8 +572,8 @@ test("the admin publication stores the offset and the read never adds it again",
   assert.equal(computed.status, 200, JSON.stringify(computed.body));
   // The fake database counts nothing, so the answer is only the offset.
   assert.deepEqual(computed.body.recap.boosters, {
-    total: 2203,
-    bySet: { A1: 1123, A2: 1080 },
+    total: OFFSET_TOTAL,
+    bySet: { A1: OFFSET_A1, A2: OFFSET_A2 },
     godpacks: 0,
   });
   // The default period covers the whole year, December 31st included.
@@ -564,13 +581,13 @@ test("the admin publication stores the offset and the read never adds it again",
 
   // The offset is stored WITH the publication, and a later read adds nothing on top of it.
   const stored = JSON.parse(community.get(2026).payload);
-  assert.equal(stored.boosters.total, 2203);
-  assert.deepEqual(stored.boosters.bySet, { A1: 1123, A2: 1080 });
+  assert.equal(stored.boosters.total, OFFSET_TOTAL);
+  assert.deepEqual(stored.boosters.bySet, { A1: OFFSET_A1, A2: OFFSET_A2 });
 
   const read = await call(db, "/yearlyrecap?year=2026");
   assert.deepEqual(read.body.recap.boosters, {
-    total: 2203,
-    bySet: { A1: 1123, A2: 1080 },
+    total: OFFSET_TOTAL,
+    bySet: { A1: OFFSET_A1, A2: OFFSET_A2 },
     godpacks: 0,
   });
 });
@@ -592,9 +609,9 @@ test("the community computation reads the yearly booster stats and counts their 
   // The godpack count is a part of the booster total, never added to it.
   assert.equal(computed.body.recap.boosters.godpacks, 2);
   // 2 recorded A1 + 1 recorded A2, plus the launch-year offsets.
-  assert.equal(computed.body.recap.boosters.bySet.A1, 2 + 1123);
-  assert.equal(computed.body.recap.boosters.bySet.A2, 1 + 1080);
-  assert.equal(computed.body.recap.boosters.total, 2 + 1123 + 1 + 1080);
+  assert.equal(computed.body.recap.boosters.bySet.A1, 2 + OFFSET_A1);
+  assert.equal(computed.body.recap.boosters.bySet.A2, 1 + OFFSET_A2);
+  assert.equal(computed.body.recap.boosters.total, 2 + OFFSET_A1 + 1 + OFFSET_A2);
 
   const read = await call(db, "/yearlyrecap?year=2026");
   assert.equal(read.body.recap.boosters.godpacks, 2);
@@ -615,5 +632,110 @@ test("a custom period still counts the dated openings inside it", async () => {
   });
   assert.equal(computed.status, 200, JSON.stringify(computed.body));
   assert.equal(computed.body.recap.boosters.godpacks, 1);
-  assert.equal(computed.body.recap.boosters.bySet.A1, 2 + 1123);
+  assert.equal(computed.body.recap.boosters.bySet.A1, 2 + OFFSET_A1);
+});
+
+test("the admin publication stores the saves counters and the points of the profile cards", async () => {
+  const { db, cards, community } = recapDb();
+  cards.points = 1200;
+
+  const computed = await call(db, "/admin/yearlyrecap?year=2026", {
+    method: "POST",
+    headers: { "x-admin-key": ADMIN_KEY },
+    adminKey: ADMIN_KEY,
+    body: {
+      minePicks: { total: 99, byRarity: { "1": 2, "3": 1 } },
+      blocks: { total: 999, byKind: { "material.stone": 5, "material.obsidian": 1 } },
+      trophies: { total: 7 },
+    },
+  });
+  assert.equal(computed.status, 200, JSON.stringify(computed.body));
+  // 2026 is the first year: the whole lifetime snapshot is the year's quantity.
+  // The sent totals are ignored, the maps are summed again.
+  assert.deepEqual(computed.body.recap.minePicks, {
+    total: 3,
+    byRarity: { "1": 2, "3": 1 },
+  });
+  assert.deepEqual(computed.body.recap.blocks, {
+    total: 6,
+    byKind: { "material.stone": 5, "material.obsidian": 1 },
+  });
+  assert.deepEqual(computed.body.recap.points, { total: 1200 });
+  assert.deepEqual(computed.body.recap.trophies, { total: 7 });
+  assert.deepEqual(computed.body.recap.lifetime, {
+    minePicks: { total: 3, byRarity: { "1": 2, "3": 1 } },
+    blocks: { total: 6, byKind: { "material.stone": 5, "material.obsidian": 1 } },
+    points: { total: 1200 },
+    trophies: { total: 7 },
+  });
+
+  const stored = JSON.parse(community.get(2026).payload);
+  assert.deepEqual(stored.lifetime, computed.body.recap.lifetime);
+});
+
+test("the next year subtracts the lifetime snapshot stored by the previous year", async () => {
+  const { db, cards, community } = recapDb();
+  cards.points = 1000;
+  const first = await call(db, "/admin/yearlyrecap?year=2026", {
+    method: "POST",
+    headers: { "x-admin-key": ADMIN_KEY },
+    adminKey: ADMIN_KEY,
+    body: {
+      minePicks: { byRarity: { "1": 2, "3": 1 } },
+      blocks: { byKind: { "material.stone": 5 } },
+      trophies: { total: 7 },
+    },
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(first.body.recap.minePicks.total, 3);
+
+  cards.points = 1500;
+  const second = await call(db, "/admin/yearlyrecap?year=2027", {
+    method: "POST",
+    headers: { "x-admin-key": ADMIN_KEY },
+    adminKey: ADMIN_KEY,
+    body: {
+      minePicks: { byRarity: { "1": 5, "2": 2 } },
+      blocks: { byKind: { "material.stone": 8, "material.obsidian": 1 } },
+      trophies: { total: 9 },
+    },
+  });
+  assert.equal(second.status, 200, JSON.stringify(second.body));
+  // Only the growth of the lifetime counters belongs to 2027; a counter that went backwards
+  // (for example a deleted account) never produces a negative number.
+  assert.deepEqual(second.body.recap.minePicks, {
+    total: 5,
+    byRarity: { "1": 3, "2": 2 },
+  });
+  assert.deepEqual(second.body.recap.blocks, {
+    total: 4,
+    byKind: { "material.stone": 3, "material.obsidian": 1 },
+  });
+  assert.deepEqual(second.body.recap.points, { total: 500 });
+  assert.deepEqual(second.body.recap.trophies, { total: 2 });
+  assert.deepEqual(JSON.parse(community.get(2027).payload).lifetime, {
+    minePicks: { total: 7, byRarity: { "1": 5, "2": 2 } },
+    blocks: { total: 9, byKind: { "material.stone": 8, "material.obsidian": 1 } },
+    points: { total: 1500 },
+    trophies: { total: 9 },
+  });
+});
+
+test("a malformed saves body is refused and stores nothing", async () => {
+  const { db, community } = recapDb();
+  for (const raw of ["[]", "not json", '"text"']) {
+    const request = new Request("https://worker.test/admin/yearlyrecap?year=2026", {
+      method: "POST",
+      headers: { "x-admin-key": ADMIN_KEY, "Content-Type": "application/json" },
+      body: raw,
+    });
+    const response = await handleYearlyRecapRequest(
+      request,
+      { db, adminKey: ADMIN_KEY },
+      new URL(request.url).pathname,
+      OPEN_WINDOW_MS
+    );
+    assert.equal(response.status, 400, raw);
+  }
+  assert.equal(community.size, 0);
 });

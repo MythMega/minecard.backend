@@ -33,10 +33,13 @@
  *     when an opening is uploaded - see `src/pickService.ts`), plus the historical offset of
  *     `yearlyRecapOffsets.json`; a custom period that is not the full year falls back to
  *     `booster_openings` inside that period;
- *   - friend picks: `booster_picks` taken inside the period, per rarity.
- *
- *   The blocked-mined total has no dated server-side row (`cards.block_mined` is a lifetime
- *   counter), so it is deliberately left out instead of printing a misleading lifetime number.
+ *   - friend picks: `booster_picks` taken inside the period, per rarity;
+ *   - mine picks, blocks mined and trophies: lifetime counters read from the latest save of
+ *     every account by `tools/yearly_recap.bat` (sent in the POST body); the year takes the
+ *     difference with the `lifetime` snapshot stored in the previous year's recap (2026 is the
+ *     first year and keeps the whole total);
+ *   - points: lifetime sum of `cards.points` (the value shown on profile cards). It follows the
+ *     same previous-year subtraction through the stored `lifetime` snapshot.
  *
  * OFFSETS
  *   The recorded totals only exist since the database was introduced: the packs opened before it
@@ -162,6 +165,14 @@ export interface RecapPeriod {
   to: string;
 }
 
+/** Lifetime counters of the community, stored so the next year can subtract them. */
+export interface LifetimeStats {
+  minePicks: { total: number; byRarity: Record<string, number> };
+  blocks: { total: number; byKind: Record<string, number> };
+  points: { total: number };
+  trophies: { total: number };
+}
+
 /** Community totals stored in `yearlyrecap.payload`. */
 export interface YearlyRecapPayload {
   year: number;
@@ -172,6 +183,19 @@ export interface YearlyRecapPayload {
   likes: { sent: number };
   boosters: { total: number; bySet: Record<string, number>; godpacks: number };
   friendPicks: { total: number; byRarity: Record<string, number> };
+  minePicks: { total: number; byRarity: Record<string, number> };
+  blocks: { total: number; byKind: Record<string, number> };
+  points: { total: number };
+  trophies: { total: number };
+  /** Lifetime snapshot taken when the year was published, used by the next year. */
+  lifetime: LifetimeStats;
+}
+
+/** Lifetime counters read from the saves by the batch script. */
+export interface RecapSavesInput {
+  minePicksByRarity: Record<string, number>;
+  blocksByKind: Record<string, number>;
+  trophies: number;
 }
 
 /** Extra booster openings of one year, keyed by extension. */
@@ -338,6 +362,103 @@ function sumGroups(map: Record<string, number>): number {
 }
 
 /**
+ * Reads a `{ key: count }` map out of an untrusted JSON value.
+ *
+ * Keys are trimmed and bounded, values are non-negative whole numbers; anything else is dropped.
+ *
+ * @param {unknown} raw - Raw map.
+ * @returns {Record<string, number>} The cleaned map, zeros dropped.
+ */
+function readCountMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (Object.keys(result).length >= 200) break;
+    const name = key.trim();
+    if (name === "" || name.length > 80) continue;
+    const count = Math.max(0, Math.trunc(Number(value) || 0));
+    if (count > 0) result[name] = count;
+  }
+  return result;
+}
+
+/**
+ * Reads the lifetime counters sent by the batch script in the POST body.
+ *
+ * Expected shape: `{ minePicks: { byRarity }, blocks: { byKind }, trophies: { total } }`.
+ * An empty body (older bat or direct call) yields empty counters instead of a refusal.
+ *
+ * @param {unknown} parsed - Parsed JSON body, or null when the body was empty.
+ * @returns {RecapSavesInput|null} The counters, or null when the shape is unusable.
+ */
+function readSavesInput(parsed: unknown): RecapSavesInput | null {
+  if (parsed === null) {
+    return { minePicksByRarity: {}, blocksByKind: {}, trophies: 0 };
+  }
+  if (typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const body = parsed as Record<string, unknown>;
+  const minePicks = body.minePicks && typeof body.minePicks === "object" ? body.minePicks : {};
+  const blocks = body.blocks && typeof body.blocks === "object" ? body.blocks : {};
+  const trophiesEntry = body.trophies;
+  const trophiesValue =
+    trophiesEntry && typeof trophiesEntry === "object"
+      ? (trophiesEntry as Record<string, unknown>).total
+      : trophiesEntry;
+  return {
+    minePicksByRarity: readCountMap((minePicks as Record<string, unknown>).byRarity),
+    blocksByKind: readCountMap((blocks as Record<string, unknown>).byKind),
+    trophies: Math.max(0, Math.trunc(Number(trophiesValue) || 0)),
+  };
+}
+
+/**
+ * Subtracts the lifetime snapshot of a previous year from the current one.
+ *
+ * @param {LifetimeStats} current - Lifetime counters now.
+ * @param {LifetimeStats|null} previous - Snapshot stored by the previous year, or null.
+ * @returns {LifetimeStats} The counters of the year (current when there is no baseline).
+ */
+export function subtractLifetime(current: LifetimeStats, previous: LifetimeStats | null): LifetimeStats {
+  if (!previous) return current;
+  const minePicksByRarity = subtractGroups(
+    current.minePicks.byRarity ?? {},
+    previous.minePicks?.byRarity ?? {}
+  );
+  const blocksByKind = subtractGroups(
+    current.blocks.byKind ?? {},
+    previous.blocks?.byKind ?? {}
+  );
+  return {
+    minePicks: { total: sumGroups(minePicksByRarity), byRarity: minePicksByRarity },
+    blocks: { total: sumGroups(blocksByKind), byKind: blocksByKind },
+    points: { total: Math.max(0, (current.points?.total ?? 0) - (previous.points?.total ?? 0)) },
+    trophies: {
+      total: Math.max(0, (current.trophies?.total ?? 0) - (previous.trophies?.total ?? 0)),
+    },
+  };
+}
+
+/**
+ * Subtracts two `{ key: count }` maps, never below zero.
+ *
+ * @param {Record<string, number>} after - Current map.
+ * @param {Record<string, number>} before - Previous map.
+ * @returns {Record<string, number>} The difference, zeros dropped.
+ */
+function subtractGroups(
+  after: Record<string, number>,
+  before: Record<string, number>
+): Record<string, number> {
+  const keys = new Set([...Object.keys(after), ...Object.keys(before)]);
+  const map: Record<string, number> = {};
+  keys.forEach((key) => {
+    const difference = Math.max(0, (after[key] ?? 0) - (before[key] ?? 0));
+    if (difference > 0) map[key] = difference;
+  });
+  return map;
+}
+
+/**
  * Adds the booster openings that predate the database to one document.
  *
  * It is added by the admin computation, before the row is stored: `yearlyrecap.payload` is the
@@ -384,7 +505,8 @@ export function applyRecapOffsets(recap: YearlyRecapPayload): YearlyRecapPayload
 export async function computeYearlyRecap(
   db: D1Database,
   year: number,
-  period: RecapPeriod
+  period: RecapPeriod,
+  savesInput: RecapSavesInput = { minePicksByRarity: {}, blocksByKind: {}, trophies: 0 }
 ): Promise<YearlyRecapPayload> {
   const from = sqlInstant(period.from);
   const to = sqlInstant(period.to);
@@ -464,9 +586,44 @@ export async function computeYearlyRecap(
     .bind(from, to)
     .all<GroupRow>();
 
+  const cardsPoints = await db
+    .prepare("SELECT COALESCE(SUM(points), 0) AS total FROM cards")
+    .bind()
+    .first<CountRow>();
+
   const tradesByRarity = readGroups(trades.results ?? []);
   const boostersBySet = readGroups(boosters.results ?? []);
   const picksByRarity = readGroups(picks.results ?? []);
+  const minePicksByRarity = readCountMap(savesInput.minePicksByRarity);
+  const blocksByKind = readCountMap(savesInput.blocksByKind);
+  const currentLifetime: LifetimeStats = {
+    minePicks: { total: sumGroups(minePicksByRarity), byRarity: minePicksByRarity },
+    blocks: { total: sumGroups(blocksByKind), byKind: blocksByKind },
+    points: { total: Math.max(0, Math.trunc(Number(cardsPoints?.total) || 0)) },
+    trophies: { total: Math.max(0, Math.trunc(Number(savesInput.trophies) || 0)) },
+  };
+
+  // The previous year's stored snapshot is the baseline: 2026 is the first year, so it keeps
+  // everything. A previous year without a snapshot (published before this feature) gives no
+  // baseline either, and the year keeps the whole total rather than inventing a subtraction.
+  let previousLifetime: LifetimeStats | null = null;
+  if (year > MIN_YEAR) {
+    try {
+      const previous = await db
+        .prepare("SELECT payload FROM yearlyrecap WHERE year = ?")
+        .bind(year - 1)
+        .first<{ payload: string }>();
+      if (previous?.payload) {
+        const parsed = JSON.parse(previous.payload) as { lifetime?: LifetimeStats };
+        if (parsed?.lifetime && typeof parsed.lifetime === "object") {
+          previousLifetime = parsed.lifetime;
+        }
+      }
+    } catch (error) {
+      console.error("Previous yearly recap baseline read failed:", error);
+    }
+  }
+  const yearly = subtractLifetime(currentLifetime, previousLifetime);
 
   return {
     year,
@@ -484,6 +641,11 @@ export async function computeYearlyRecap(
       godpacks: Math.max(0, Math.trunc(Number(godpacks?.total) || 0)),
     },
     friendPicks: { total: sumGroups(picksByRarity), byRarity: picksByRarity },
+    minePicks: yearly.minePicks,
+    blocks: yearly.blocks,
+    points: yearly.points,
+    trophies: yearly.trophies,
+    lifetime: currentLifetime,
   };
 }
 
@@ -583,8 +745,28 @@ async function writeRecap(request: Request, context: YearlyRecapContext): Promis
     return jsonResponse({ error: "La fin de la période doit suivre son début." }, 400);
   }
 
+  let rawBody = "";
   try {
-    const computed = await computeYearlyRecap(context.db, year, period);
+    rawBody = (await request.text()).trim();
+  } catch {
+    rawBody = "";
+  }
+  let savesInput: RecapSavesInput | null;
+  if (rawBody === "") {
+    savesInput = readSavesInput(null);
+  } else {
+    try {
+      savesInput = readSavesInput(JSON.parse(rawBody));
+    } catch {
+      savesInput = null;
+    }
+  }
+  if (savesInput === null) {
+    return jsonResponse({ error: "Le corps de la requête est invalide." }, 400);
+  }
+
+  try {
+    const computed = await computeYearlyRecap(context.db, year, period, savesInput);
     // The offset belongs to the publication, not to the read: the admin route stores the total the
     // page must show, and `GET` never adds anything to it.
     const recap = applyRecapOffsets(computed);

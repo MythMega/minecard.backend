@@ -35,11 +35,12 @@ curl -H "x-admin-key: $ADMIN_KEY" \
   https://minecard-backend.jordanmorindev.workers.dev/admin/backup
 ```
 
-Le fichier contient les onze tables (`users`, `yearlyrecap`, `yearlyrecap_user`, `userreport`,
-`likes`, `cards`, `trades`, `saves`, `favorite`, `wishlist`, `like_daily_target`), colonnes et lignes
-comprises, plus un horodatage `exported_at`. Les compteurs de likes, le bonus en attente, les likes
-déjà donnés aujourd'hui, les récaps partagés et les rapports des joueurs voyagent donc avec la
-sauvegarde.
+Le fichier contient les quatorze tables (`users`, `yearlyrecap`, `yearlyrecap_user`, `userreport`,
+`likes`, `cards`, `trades`, `saves`, `favorite`, `wishlist`, `like_daily_target`, `booster_openings`,
+`booster_picks`, `booster_opened_stats`), colonnes et lignes comprises, plus un horodatage
+`exported_at`. Les compteurs de likes, le bonus en attente, les likes déjà donnés aujourd'hui, les
+récaps partagés, les rapports des joueurs, les packs d'amis et les compteurs annuels de boosters
+voyagent donc avec la sauvegarde.
 
 ## Restaurer (tout réécrire)
 
@@ -74,15 +75,17 @@ octets), 10 Mo maximum, 50 Mo une fois décompressé.
 ## Ce que fait la restauration
 
 1. **Validation complète avant la première écriture.** Le marqueur `format`, la `version`, les
-   onze tables, chaque colonne (comparée au schéma réel via `PRAGMA table_info`) et la largeur
+   quatorze tables, chaque colonne (comparée au schéma réel via `PRAGMA table_info`) et la largeur
    de chaque ligne sont vérifiés. Un fichier écrit avant l'ajout d'une table optionnelle
    (`yearlyrecap`, `yearlyrecap_user`, `userreport`, `favorite`, `wishlist`, `likes`,
-   `like_daily_target`) reste acceptable : la table est alors vidée et aucun ligne n'est insérée.
+   `like_daily_target`, `booster_openings`, `booster_picks`, `booster_opened_stats`) reste
+   acceptable : la table est alors vidée et aucune ligne n'est insérée.
    Un fichier douteux répond `400` sans rien modifier.
 2. **Instantané** de l'état courant, renvoyé dans `safety_backup` (voir ci-dessus).
-3. **Vidage** des onze tables en un seul `batch()` atomique, enfants d'abord
-   (`like_daily_target`, `wishlist`, `favorite`, `saves`, `trades`, `cards`, `likes`, `userreport`,
-   `yearlyrecap_user`, `yearlyrecap`, `users`).
+3. **Vidage** des quatorze tables en un seul `batch()` atomique, enfants d'abord
+   (`booster_opened_stats`, `booster_picks`, `booster_openings`, `like_daily_target`, `wishlist`,
+   `favorite`, `saves`, `trades`, `cards`, `likes`, `userreport`, `yearlyrecap_user`, `yearlyrecap`,
+   `users`).
 4. **Insertion** des lignes par lots de 40 (`batch()` atomique par lot), `users` avant ses enfants
    à cause des clés étrangères.
 
