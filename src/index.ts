@@ -387,8 +387,16 @@ export default {
 
         const result = await upsertCard(db, validation.data);
 
-        if (result.status === 403 || result.status === 409) {
-          return jsonResponse({ error: result.error }, result.status);
+        if (result.status === 403) {
+          return jsonResponse({ error: result.error }, 403);
+        }
+        if (result.status === 409) {
+          // The game reads `code` to tell a policy refusal (`reservedUsername`, `invalidUsername`)
+          // from a pseudo already taken by another account.
+          return jsonResponse(
+            { error: result.error, ...(result.code ? { code: result.code } : {}) },
+            409
+          );
         }
 
         return jsonResponse(

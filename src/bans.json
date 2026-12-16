@@ -1,0 +1,9 @@
+{
+  "banned_full": ["steve", "alex", "admin", "moderator", "moderateur", "moderater", "mythmega", "deleted_user","jmdev"],
+
+  "banned_parts": ["pd", "pede", "negr", "bougno", "nigg", "isra", "lepen", "natenyahu", "fuck", "woke", "gwin", "salop", "pute", "merde", "con", "prout", "pisse", "lgbt", "setpembre", "allah", "juif", "musulman", "muslim","arab", "jew", "pales", "fag", "xxx", "porn", "slut", "bitc", "biat", "fock", "gay", "lgbt", "trans", "terrori", "ass"],
+
+  "derogated_usernames": [
+    "cassandra"
+  ]
+}

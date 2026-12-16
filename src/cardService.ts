@@ -1,6 +1,6 @@
 // The extension is explicit: Node runs this module in the tests (`npm test`), and it needs one
 // (see `allowImportingTsExtensions`). The worker bundles it exactly the same way.
-import { isDeletedUsername } from "./accountService.ts";
+import bans from "./bans.json" with { type: "json" };
 import { writeFavorites } from "./favoriteService.ts";
 import { writeWishlist } from "./wishlistService.ts";
 
@@ -71,13 +71,107 @@ export type UpsertResult =
   | { status: 201; action: "created"; card: PublicCard }
   | { status: 200; action: "updated"; card: PublicCard }
   | { status: 403; error: string }
-  | { status: 409; error: string };
+  | { status: 409; error: string; code?: string };
 
 /** Message of the 409 answered when another account already uses the pseudo. */
 export const USERNAME_TAKEN_ERROR = "Ce pseudo est déjà pris par un autre joueur.";
 
-/** Message of the 409 answered when the pseudo belongs to the tombstone account. */
+/** Message of the 409 answered when the pseudo is banned, reserved or deleted. */
 export const RESERVED_USERNAME_ERROR = "Ce pseudo est réservé.";
+
+/** Message of the 409 answered when the pseudo breaks the pseudo rules. */
+export const INVALID_USERNAME_ERROR =
+  "Ce pseudo n'accepte que les lettres A-Z, les chiffres et _ - ', avec au moins 3 lettres dont 2 différentes.";
+
+/** Machine-readable code of the banned or reserved pseudo refusal, read by the game. */
+export const RESERVED_USERNAME_CODE = "reservedUsername";
+
+/** Machine-readable code of the malformed pseudo refusal, read by the game. */
+export const INVALID_USERNAME_CODE = "invalidUsername";
+
+/** Characters a pseudo may contain: letters A-Za-z, digits, `_`, `-` and `'`. */
+const USERNAME_ALLOWED_PATTERN = /^[A-Za-z0-9_'-]+$/;
+
+/** Minimum number of letters a pseudo must hold. */
+const USERNAME_MIN_LETTERS = 3;
+
+/** Minimum number of different letters a pseudo must hold. */
+const USERNAME_MIN_DISTINCT_LETTERS = 2;
+
+/**
+ * Tells whether a pseudo follows the same rules as the game (`js/business/PseudoRules.js`).
+ *
+ * @param {unknown} value - Candidate pseudo.
+ * @returns {boolean} True when the pseudo is allowed.
+ */
+export function isUsernameFormatValid(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  if (text === "" || !USERNAME_ALLOWED_PATTERN.test(text)) return false;
+  const letters = text.match(/[A-Za-z]/g) ?? [];
+  if (letters.length < USERNAME_MIN_LETTERS) return false;
+  const distinct = new Set(letters.map((letter) => letter.toLowerCase()));
+  return distinct.size >= USERNAME_MIN_DISTINCT_LETTERS;
+}
+
+/**
+ * Normalizes one word of `bans.json` for a comparison: lowercase, trimmed.
+ *
+ * @param {unknown} value - Raw word.
+ * @returns {string} The comparable word, or an empty string.
+ */
+function normalizeBannedWord(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+/**
+ * Reads one list of `bans.json`, dropping blanks and non-strings.
+ *
+ * @param {unknown} list - Raw list.
+ * @returns {string[]} The normalized words.
+ */
+function readWordList(list: unknown): string[] {
+  if (!Array.isArray(list)) return [];
+  return list.map(normalizeBannedWord).filter((word) => word !== "");
+}
+
+const BANNED_FULL = readWordList(bans.banned_full);
+const BANNED_PARTS = readWordList(bans.banned_parts);
+
+/** Pseudos exempted by hand: an exact match, whatever the case, bypasses both ban lists. */
+const DEROGATED_USERNAMES = readWordList(bans.derogated_usernames);
+
+/**
+ * Applies the pseudo policy of the server: format, then `bans.json`.
+ *
+ * The ban lists live in `bans.json` (`banned_full` refuses an exact pseudo, `banned_parts`
+ * refuses any pseudo that contains the fragment), and are compared case-insensitively. A pseudo
+ * listed in `derogated_usernames` is exempted from BOTH lists, but only for that exact pseudo
+ * (`Cassandra` passes even when `ass` is banned, `Cassandra2` does not). The format rule still
+ * applies to everyone. The check runs on EVERY publication, so an account whose pseudo was
+ * already online under an old rule must choose another pseudo before it can republish.
+ *
+ * @param {unknown} username - Candidate pseudo.
+ * @returns {{error: string, code: string}|null} The refusal, or null when the pseudo is accepted.
+ */
+export function usernamePolicyRefusal(
+  username: unknown
+): { error: string; code: string } | null {
+  if (!isUsernameFormatValid(username)) {
+    return { error: INVALID_USERNAME_ERROR, code: INVALID_USERNAME_CODE };
+  }
+  const normalized = normalizeBannedWord(username);
+  if (DEROGATED_USERNAMES.includes(normalized)) {
+    return null;
+  }
+  if (
+    BANNED_FULL.includes(normalized) ||
+    BANNED_PARTS.some((part) => normalized.includes(part))
+  ) {
+    return { error: RESERVED_USERNAME_ERROR, code: RESERVED_USERNAME_CODE };
+  }
+  return null;
+}
 
 /**
  * Compares two pseudos the way the database does: case-insensitively.
@@ -171,11 +265,13 @@ export async function upsertCard(
   db: D1Database,
   input: UpsertCardInput
 ): Promise<UpsertResult> {
-  // `deleted_user` is reserved for the tombstone account (see `accountService.ts`). The official
-  // client also refuses it through `settings/blockednames.json`; this is the second door, so a
-  // modified client cannot create a second account with that pseudo.
-  if (isDeletedUsername(input.username)) {
-    return { status: 409, error: RESERVED_USERNAME_ERROR };
+  // The pseudo rules and `bans.json` are checked on every publication, updates included: an
+  // account whose pseudo was already online under an old rule must rename before republishing.
+  // `bans.json` alone decides what is banned: an entry of `banned_full` (`deleted_user` included)
+  // refuses that exact pseudo only, an entry of `banned_parts` refuses every pseudo containing it.
+  const policyRefusal = usernamePolicyRefusal(input.username);
+  if (policyRefusal) {
+    return { status: 409, ...policyRefusal };
   }
 
   const existingUser = await db
