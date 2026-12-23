@@ -21,6 +21,8 @@ import {
   handleTradeRequest,
   isRarityOpenAtFriendship,
   readWantedCardKey,
+  TRADE_EXPIRY_HOURS,
+  TRADE_MAX_LIFETIME_DAYS,
 } from "../src/tradeService.ts";
 
 const INITIATOR = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
@@ -558,5 +560,217 @@ test("the missing-cards route authenticates the caller before reading any save",
     partner_uuid: RESPONDER,
   });
   assert.equal(result.status, 403);
+});
+
+/** SQL expression of the sliding deadline shared by every interaction. */
+const NEXT_EXPIRY = `min(datetime('now', '+${TRADE_EXPIRY_HOURS} hours'), datetime(created_at, '+${TRADE_MAX_LIFETIME_DAYS} days'))`;
+
+/**
+ * D1 stand-in that records every write and serves one configurable trade row.
+ *
+ * @param {{status?: string, initiatorClaimed?: string|null,
+ *   responderClaimed?: string|null}} [options] - Stored trade shape.
+ * @returns {{db: object, writes: Array<{sql: string, values: unknown[]}>}} The fake and its writes.
+ */
+function expiryDb({
+  status = "pending",
+  initiatorClaimed = null,
+  responderClaimed = null,
+} = {}) {
+  const writes = [];
+  const initiatorCard = {
+    key: "SERIE-A1 _ W001_classic",
+    card_id: "SERIE-A1 / W001",
+    style: "classic",
+    set: "A1",
+    rarity: 3,
+    name: "Creeper",
+  };
+  const responderCard = {
+    key: "SERIE-A1 _ W002_classic",
+    card_id: "SERIE-A1 / W002",
+    style: "classic",
+    set: "A1",
+    rarity: 3,
+    name: "Skeleton",
+  };
+  const hasProposal = status !== "pending";
+  const row = {
+    id: "trade-id",
+    status,
+    rarity: 3,
+    initiator_uuid: INITIATOR,
+    responder_uuid: RESPONDER,
+    initiator_card_key: initiatorCard.key,
+    initiator_card_json: JSON.stringify(initiatorCard),
+    responder_card_key: hasProposal ? responderCard.key : null,
+    responder_card_json: hasProposal ? JSON.stringify(responderCard) : null,
+    wanted_card_key: null,
+    fast_accepted_at: null,
+    sparks_cost: 9,
+    ender_eyes_cost: 3,
+    created_at: "2026-12-01 00:00:00",
+    updated_at: "2026-12-01 00:00:00",
+    expires_at: "2026-12-02 00:00:00",
+    initiator_claimed_at: initiatorClaimed,
+    responder_claimed_at: responderClaimed,
+    closed_at: null,
+  };
+  const db = {
+    prepare(sql) {
+      return {
+        // The sweep runs a statement without any bound value.
+        async run() {
+          writes.push({ sql, values: [] });
+          return { success: true, meta: { changes: 1 } };
+        },
+        bind(...values) {
+          return {
+            async first() {
+              if (/SELECT auth_code FROM users/.test(sql)) return { auth_code: AUTH_CODE };
+              if (/SELECT username FROM cards WHERE uuid/.test(sql)) return { username: "Répondeur" };
+              if (/SELECT \* FROM trades WHERE id/.test(sql)) return row;
+              return null;
+            },
+            async all() {
+              if (/FROM cards WHERE uuid IN/.test(sql)) {
+                return {
+                  results: [
+                    { uuid: INITIATOR, username: "Initiateur" },
+                    { uuid: RESPONDER, username: "Répondeur" },
+                  ],
+                };
+              }
+              return { results: [] };
+            },
+            async run() {
+              writes.push({ sql, values });
+              return { success: true, meta: { changes: 1 } };
+            },
+          };
+        },
+      };
+    },
+  };
+  return { db, writes };
+}
+
+/**
+ * Calls one trade route with a JSON body.
+ *
+ * @param {object} db - Fake database.
+ * @param {string} path - Route path.
+ * @param {object} body - JSON body.
+ * @returns {Promise<{status: number, body: object}>} The route result.
+ */
+function callTrade(db, path, body) {
+  return handleTradeRequest(
+    new Request(`https://worker.test${path}`, { method: "POST", body: JSON.stringify(body) }),
+    db,
+    path
+  );
+}
+
+/**
+ * Calls `GET /trades` as the initiator.
+ *
+ * @param {object} db - Fake database.
+ * @returns {Promise<{status: number, body: object}>} The route result.
+ */
+function listAsInitiator(db) {
+  return handleTradeRequest(
+    new Request(
+      `https://worker.test/trades?uuid=${INITIATOR}&auth_code=${AUTH_CODE}`,
+      { method: "GET" }
+    ),
+    db,
+    "/trades"
+  );
+}
+
+test("the sliding deadline is 24 h and never passes five days after creation", () => {
+  assert.equal(TRADE_EXPIRY_HOURS, 24);
+  assert.equal(TRADE_MAX_LIFETIME_DAYS, 5);
+});
+
+test("a counter-proposal pushes the deadline 24 h ahead, capped at five days", async () => {
+  const { db, writes } = expiryDb({ status: "pending" });
+  const result = await callTrade(db, "/trades/respond", {
+    uuid: RESPONDER,
+    auth_code: AUTH_CODE,
+    trade_id: "trade-id",
+    action: "propose",
+    friendship_stars: 3,
+    card: {
+      key: "SERIE-A1 _ W002_classic",
+      card_id: "SERIE-A1 / W002",
+      style: "classic",
+      set: "A1",
+      rarity: 3,
+      name: "Skeleton",
+    },
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "proposed");
+  const update = writes.find((write) => /SET status = 'proposed'/.test(write.sql));
+  assert.ok(update, "the proposal must be written");
+  assert.ok(update.sql.includes(`expires_at = ${NEXT_EXPIRY}`), update.sql);
+});
+
+test("accepting a proposal pushes the deadline 24 h ahead, capped at five days", async () => {
+  const { db, writes } = expiryDb({ status: "proposed" });
+  const result = await callTrade(db, "/trades/accept", {
+    uuid: INITIATOR,
+    auth_code: AUTH_CODE,
+    trade_id: "trade-id",
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "accepted");
+  const update = writes.find((write) => /SET status = 'accepted'/.test(write.sql));
+  assert.ok(update, "the acceptance must be written");
+  assert.ok(update.sql.includes(`expires_at = ${NEXT_EXPIRY}`), update.sql);
+});
+
+test("a fast answer pushes the deadline 24 h ahead, capped at five days", async () => {
+  const { db, writes } = fastDb({
+    save: saveBlob([{ key: "SERIE-A1 _ W002_classic", quantity: 2 }]),
+  });
+  const result = await answerFast(db, fastBody());
+
+  assert.equal(result.status, 200);
+  const update = writes.find((write) => /SET status = 'accepted'/.test(write.sql));
+  assert.ok(update, "the fast acceptance must be written");
+  assert.ok(update.sql.includes(`expires_at = ${NEXT_EXPIRY}`), update.sql);
+});
+
+test("withdrawing a proposal pushes the deadline 24 h ahead, capped at five days", async () => {
+  const { db, writes } = expiryDb({ status: "proposed" });
+  const result = await callTrade(db, "/trades/cancel", {
+    uuid: RESPONDER,
+    auth_code: AUTH_CODE,
+    trade_id: "trade-id",
+  });
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.status, "pending");
+  const update = writes.find((write) => /SET status = 'pending'/.test(write.sql));
+  assert.ok(update, "the withdrawal must be written");
+  assert.ok(update.sql.includes(`expires_at = ${NEXT_EXPIRY}`), update.sql);
+});
+
+test("the list expires overdue trades, unclaimed accepted trades included", async () => {
+  const { db, writes } = expiryDb({ status: "accepted" });
+  const result = await listAsInitiator(db);
+
+  assert.equal(result.status, 200);
+  const sweep = writes.find((write) => /SET status = 'expired'/.test(write.sql));
+  assert.ok(sweep, "the sweep must run before the lists are read");
+  assert.match(sweep.sql, /status IN \('pending', 'proposed'\)/);
+  assert.match(sweep.sql, /status = 'accepted'/);
+  assert.match(sweep.sql, /initiator_claimed_at IS NULL/);
+  assert.match(sweep.sql, /responder_claimed_at IS NULL/);
+  assert.match(sweep.sql, /expires_at <= datetime\('now'\)/);
 });
 

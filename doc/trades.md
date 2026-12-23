@@ -19,7 +19,7 @@ d'**Œil de l'End** et les statistiques restent locaux au navigateur.
 | Coût en Sparks | rareté² (rareté 4 = 16 Sparks, rareté 6 = 36) |
 | Stock d'Œil de l'End | 5 maximum, +1 par jour UTC, **stocké localement** |
 | Demandes ouvertes simultanées | 1 par initiateur (`pending` + `proposed`) |
-| Délai | 24 h avant expiration automatique, remboursement des deux côtés |
+| Délai | 24 h sans interaction, plafonné à 5 jours après la création ; expiration automatique et remboursement des deux côtés |
 | Cartes proposées | uniquement des doublons (vérifié côté client) |
 | Statistiques | **locales** (`user_state["trades"].stats`), jamais en base |
 
@@ -56,11 +56,25 @@ invalide reçoit `403`.
 | `completed` | Les deux joueurs ont récupéré leur carte |
 | `declined` | B a refusé (remboursement de A) |
 | `cancelled` | A a annulé, ou un joueur a refusé la carte reçue (remboursement des deux) |
-| `expired` | 24 h écoulées avant acceptation (remboursement des deux) |
+| `expired` | 24 h sans interaction (ou 5 jours après la création) sur un échange encore remboursable (remboursement des deux) |
 
 Un retrait de contre-proposition par B (`cancel` sur un trade `proposed`) ne
 crée pas un statut à part : le trade revient à `pending` et B récupère sa
 carte et ses Œils de l'End.
+
+### Délai glissant
+
+L'échéance d'un échange est `expires_at = min(maintenant + 24 h, created_at + 5 jours)`,
+calculée avec l'horloge du worker. Chaque interaction sur l'échange (création,
+contre-proposition, acceptation, réponse rapide, retrait d'une contre-proposition)
+repousse donc l'échéance de 24 h, sans jamais dépasser **5 jours après la création**.
+Une lecture (`GET /trades`) n'est pas une interaction : elle ne repousse rien.
+
+Le balayage de `GET /trades` passe en `expired` les échanges `pending` et `proposed` dont
+l'échéance est passée, ainsi que les échanges `accepted` dont **aucune** carte n'a encore
+été récupérée. Dès qu'un joueur a récupéré sa carte, l'échange n'expire plus : le clore
+rembourserait l'autre côté alors que la carte récupérée est déjà partie, ce qui la
+dupliquerait.
 
 ## Courses de statut
 
@@ -98,8 +112,9 @@ Toutes les réponses sont du JSON. Les erreurs suivent le format existant
 
 ### `GET /trades?uuid=…&auth_code=…`
 
-Liste les échanges du joueur et **expire d'abord** ceux qui sont ouverts depuis
-plus de 24 h. Aucun solde n'est renvoyé : les Œils de l'End sont locaux.
+Liste les échanges du joueur et **expire d'abord** ceux qui sont restés 24 h sans
+interaction, ou qui atteignent 5 jours après leur création (voir « Délai glissant »).
+Aucun solde n'est renvoyé : les Œils de l'End sont locaux.
 
 ```json
 {
@@ -150,9 +165,10 @@ Pour la rareté 6, `friendship_stars` doit valoir au moins 4, sinon la réponse 
 `400` et rien n'est écrit.
 
 La date d'initiation est écrite par l'horloge du **worker** (`created_at`) et
-l'échéance en découle : une horloge client faussée ne peut ni allonger ni
-raccourcir le délai de 24 h. Aucun chemin d'illustration n'est envoyé : le
-receveur résout l'image depuis son propre catalogue avec `card.key`.
+l'échéance en découle (`expires_at = maintenant + 24 h`) : une horloge client faussée ne
+peut ni allonger ni raccourcir le délai. Les interactions suivantes repoussent cette
+échéance de 24 h, plafonnée à 5 jours après `created_at`. Aucun chemin d'illustration
+n'est envoyé : le receveur résout l'image depuis son propre catalogue avec `card.key`.
 
 - `201` : `{ "trade": { … } }`
 - `404` : le destinataire n'a pas publié sa carte
@@ -184,8 +200,9 @@ trade.
 { "uuid": "…", "auth_code": "…", "trade_id": "…" }
 ```
 
-Passe le trade en `accepted`. Aucun remboursement : les deux côtés gardent
-leurs ressources engagées jusqu'à la récupération.
+Passe le trade en `accepted` et repousse l'échéance de 24 h (plafond de 5 jours).
+Aucun remboursement : les deux côtés gardent leurs ressources engagées jusqu'à la
+récupération.
 
 ### `POST /trades/cancel` — annuler (A) ou retirer sa contre-proposition (B)
 
@@ -194,7 +211,8 @@ leurs ressources engagées jusqu'à la récupération.
 ```
 
 - A sur `pending`/`proposed` → `cancelled` ; le client rembourse les deux côtés.
-- B sur `proposed` → retour à `pending` ; le client rembourse B uniquement.
+- B sur `proposed` → retour à `pending` et l'échéance est repoussée de 24 h (plafond de
+  5 jours) ; le client rembourse B uniquement.
 
 ### `POST /trades/refuse` — refuser une carte reçue et clore pour les deux
 
@@ -219,7 +237,8 @@ dupliquerait.
 ```
 
 Marque la récupération du joueur. Quand les **deux** ont récupéré, le trade
-passe en `completed`. Répondre `completed` deux fois est sans effet.
+passe en `completed`. Répondre `completed` deux fois est sans effet. Dès qu'une carte
+est récupérée, l'échange ne peut plus expirer.
 
 ### `POST /trades/missing` — les cartes que l'autre joueur possède
 
@@ -305,7 +324,7 @@ la première fois qu'il observe une transition de statut :
 | `completed` | échanges conclus |
 | `cancelled` | annulés par l'initiateur |
 | `declined` | refusés par le destinataire |
-| `expired` | expirés au bout de 24 h |
+| `expired` | expirés après 24 h sans interaction (ou au bout de 5 jours) |
 | `sparksSpent` | Sparks réellement dépensés (échanges conclus uniquement) |
 | `enderEyesSpent` | Œils de l'End réellement dépensés |
 | `cardsGiven` / `cardsReceived` | cartes données / reçues |
@@ -320,11 +339,15 @@ rareté (`byRarity`).
 npx wrangler d1 execute minecard-db --file=./sql/schema/03-trade-table.sql --remote
 # base déjà créée avant la rareté 6 : reconstruire la table une fois
 npx wrangler d1 execute minecard-db --file=./sql/schema/11-trade-rarity-6.sql --remote
+# délai glissant : recalcule l'échéance des échanges ouverts depuis leur dernière interaction
+npx wrangler d1 execute minecard-db --file=./sql/schema/22-trade-sliding-expiry.sql --remote
 npx wrangler deploy
 ```
 
-Les deux scripts conservent les échanges existants : `03` ne crée que ce qui
-manque, et `11` recopie chaque ligne avant de reposer les index.
+Les scripts `03` et `11` conservent les échanges existants : `03` ne crée que ce qui
+manque, et `11` recopie chaque ligne avant de reposer les index. `22` ne change aucun
+statut : il recalcule seulement `expires_at` des échanges encore ouverts à partir de leur
+dernière interaction (`updated_at`), avec le plafond de 5 jours.
 
 ## Tests live (trade rapide)
 
@@ -354,9 +377,10 @@ nettoyage est `sql/schema/admin/clean_testuserbdd_accounts.sql`.
   (`user_state["trades"]`, avec le jour UTC du dernier rafraîchissement). Une
   requête d'échange ne fait donc qu'une lecture d'authentification, au lieu de
   lire, remettre à niveau puis dépenser une ligne de monnaie.
-- **`accepted` n'expire pas** : la carte est déjà engagée et le trade n'attend
-  plus qu'une récupération. L'expirer après qu'un joueur a récupéré sa carte
-  créerait une duplication.
+- **Un `accepted` non réclamé expire comme les autres** : tant qu'aucune carte n'a été
+  récupérée, le clore et rembourser les deux côtés est sûr. En revanche, dès qu'un joueur
+  a récupéré sa carte, l'échange n'expire plus : l'expirer après qu'un joueur a récupéré
+  sa carte créerait une duplication.
 - **Aucune donnée de collection** n'est envoyée au worker en dehors du payload
   de la carte échangée, sauf les clés lues à la demande dans une sauvegarde
   **en ligne** (`POST /trades/missing`, pour l'aura des cartes manquantes) : le

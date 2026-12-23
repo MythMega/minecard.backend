@@ -8,8 +8,9 @@
  * EVERYTHING THE WORKER OWNS
  *   - the status machine of a trade, one status per phase (`pending`,
  *     `proposed`, `accepted`, `completed`, `declined`, `cancelled`, `expired`);
- *   - the 24 h deadline: every authenticated request first expires the overdue
- *     trades, and the client refunds what its local escrow still holds.
+ *   - the sliding 24 h deadline: every interaction pushes the expiry 24 h ahead,
+ *     capped at five days after the creation; a list request first expires the
+ *     overdue trades, and the client refunds what its local escrow still holds.
  *
  * WHAT THE WORKER DOES NOT OWN
  *   The collection, the Sparks balance and the Ender Eyes stock all live in the
@@ -54,8 +55,20 @@ export const MAX_TRADE_RARITY = 6;
  */
 export const FRIENDSHIP_STARS_FOR_UNIQUE = 4;
 
-/** Deadline of a trade that is not accepted yet, in hours. */
-const TRADE_EXPIRY_HOURS = 24;
+/** Hours without an interaction after which an open trade expires. */
+export const TRADE_EXPIRY_HOURS = 24;
+
+/** Maximum lifetime of a trade, in days from its creation, whatever the interactions. */
+export const TRADE_MAX_LIFETIME_DAYS = 5;
+
+/**
+ * SQL expression of the next expiry of a trade, computed from the server clock of the action.
+ *
+ * An interaction pushes the deadline to 24 h later without ever passing 5 days after the
+ * creation. `created_at` is written by the server clock at creation, and every `datetime()`
+ * result uses the same `YYYY-MM-DD HH:MM:SS` format, so `min()` compares them chronologically.
+ */
+const NEXT_EXPIRY_SQL = `min(datetime('now', '+${TRADE_EXPIRY_HOURS} hours'), datetime(created_at, '+${TRADE_MAX_LIFETIME_DAYS} days'))`;
 
 /** Version of the `.save` container the game exports (`SaveFile.SAVE_VERSION`). */
 const SAVE_VERSION = 1;
@@ -68,7 +81,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0
  */
 const MAX_WANTED_CARD_KEY_LENGTH = 120;
 
-/** Statuses that still wait for an answer (they expire after 24 h). */
+/** Statuses that still wait for an answer (they expire after 24 h without interaction). */
 const OPEN_REQUEST_STATUSES = ["pending", "proposed"] as const;
 
 /**
@@ -290,7 +303,13 @@ async function authenticate(db: D1Database, uuid: string, authCode: string): Pro
 }
 
 /**
- * Expires every trade that was never accepted within the deadline.
+ * Expires every trade that stayed 24 h without interaction, or reached 5 days of lifetime.
+ *
+ * The deadline itself is maintained by every interaction (`expires_at` is pushed to 24 h later,
+ * capped at 5 days after `created_at`); this sweep only closes the rows whose deadline passed.
+ * A `pending` or `proposed` trade is always refundable. An `accepted` trade only expires while
+ * NEITHER side claimed its card: once a card was taken, closing the trade would let the taker
+ * keep it while the other side is refunded, which duplicates that card.
  *
  * Only the status is written: the card, the Sparks and the Ender Eyes stay in
  * the local escrow of each side, and the client refunds them on its next
@@ -307,7 +326,14 @@ async function expireOverdueTrades(db: D1Database): Promise<void> {
     .prepare(
       `UPDATE trades
        SET status = 'expired', closed_at = datetime('now'), updated_at = datetime('now')
-       WHERE status IN ('pending', 'proposed') AND expires_at <= datetime('now')`
+       WHERE (
+         status IN ('pending', 'proposed')
+         OR (
+           status = 'accepted'
+           AND initiator_claimed_at IS NULL
+           AND responder_claimed_at IS NULL
+         )
+       ) AND expires_at <= datetime('now')`
     )
     .run();
 }
@@ -875,7 +901,8 @@ async function acceptWantedCard(
     .prepare(
       `UPDATE trades
        SET status = 'accepted', responder_card_key = ?, responder_card_json = ?,
-           fast_accepted_at = datetime('now'), updated_at = datetime('now')
+           fast_accepted_at = datetime('now'), updated_at = datetime('now'),
+           expires_at = ${NEXT_EXPIRY_SQL}
        WHERE id = ? AND status IN ('pending', 'proposed')`
     )
     .bind(validation.card.key, JSON.stringify(validation.card), trade.id)
@@ -950,7 +977,8 @@ async function respondToTrade(
   const updated = await db
     .prepare(
       `UPDATE trades
-       SET status = 'proposed', responder_card_key = ?, responder_card_json = ?, updated_at = datetime('now')
+       SET status = 'proposed', responder_card_key = ?, responder_card_json = ?,
+           updated_at = datetime('now'), expires_at = ${NEXT_EXPIRY_SQL}
        WHERE id = ? AND status IN ('pending', 'proposed')`
     )
     .bind(validation.card.key, JSON.stringify(validation.card), trade.id)
@@ -986,7 +1014,8 @@ async function acceptTrade(
 
   const updated = await db
     .prepare(
-      `UPDATE trades SET status = 'accepted', updated_at = datetime('now')
+      `UPDATE trades
+       SET status = 'accepted', updated_at = datetime('now'), expires_at = ${NEXT_EXPIRY_SQL}
        WHERE id = ? AND status = 'proposed'`
     )
     .bind(trade.id)
@@ -1024,7 +1053,7 @@ async function cancelTrade(
       .prepare(
         `UPDATE trades
          SET status = 'pending', responder_card_key = NULL, responder_card_json = NULL,
-             updated_at = datetime('now')
+             updated_at = datetime('now'), expires_at = ${NEXT_EXPIRY_SQL}
          WHERE id = ? AND status = 'proposed'`
       )
       .bind(trade.id)
