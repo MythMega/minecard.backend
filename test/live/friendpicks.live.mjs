@@ -5,11 +5,13 @@
  *
  * WHAT IT CHECKS
  *   - an opening is stored once per `(uuid, code)`, and the account keeps its ten newest;
- *   - a friend pick is a pack of a requested player, younger than 72 h, with its five cards and the
- *     pseudo and avatar of its owner;
- *   - the packs the client already received are never offered again — this is exactly what the
- *     client sends at UTC midnight, with the packs of the day it just lived, and what makes the new
- *     day different from the old one;
+ *   - the whole follow list is read: more than ten friends can contribute, and every fresh pack of
+ *     the friends selected is returned (up to ten rows);
+ *   - a fresh god pack is placed before every normal pack;
+ *   - a pick is a pack of a requested player, younger than 72 h, with its five cards and the pseudo
+ *     and avatar of its owner;
+ *   - the packs the client already received (`seen`) are never offered again, and a pack this client
+ *     already took a card from (`booster_picks`) is excluded even when `seen` is empty;
  *   - a friend with nothing fresh simply contributes nothing, and a pack too old is invisible;
  *   - at most ten packs, never the player's own UUID, never the same pack twice;
  *   - a wrong secret code, a malformed body and a wrong method are refused.
@@ -128,14 +130,15 @@ function hoursAgo(hours) {
  * @param {string} code - Share code of the pack.
  * @param {number} ageHours - Age of the opening, in hours.
  * @param {string} [setId="A1"] - Extension of the pack.
+ * @param {boolean} [godpack=false] - Whether the pack was a god pack.
  * @returns {object} The opening.
  */
-function opening(code, ageHours, setId = "A1") {
+function opening(code, ageHours, setId = "A1", godpack = false) {
   return {
     code,
     set_id: setId,
     opened_at: hoursAgo(ageHours),
-    godpack: false,
+    godpack,
     // The real shape of a collection key (`SERIE-A1 _ P003_classic`), spaces included: a check
     // that only used `A1_1` would pass while every pick of a real pack was refused.
     cards: Array.from({ length: 5 }, (_, index) => `SERIE-${setId} _ C${index + 1}_classic`),
@@ -152,7 +155,8 @@ function opening(code, ageHours, setId = "A1") {
 async function newPlayer(label) {
   const uuid = randomUUID();
   const code = authCode();
-  const username = `${OPTIONS.prefix} ${RUN} ${label}`;
+  // The worker refuses spaces in a pseudo: underscores keep the TESTUSERBDD marker for cleanup.
+  const username = `${OPTIONS.prefix}_${RUN}_${label}`;
   const avatar = `assets/img/profile/${RUN}-${label}.png`;
   const { status } = await call("POST", "/cards", {
     uuid,
@@ -252,10 +256,14 @@ async function run() {
     answer.status
   );
 
-  answer = await upload(bob, [opening("bob-stale", 80), opening("bob-fresh", 2, "A2")]);
+  answer = await upload(bob, [
+    opening("bob-stale", 80),
+    opening("bob-fresh", 2, "A2"),
+    opening("bob-god", 1, "A1", true),
+  ]);
   check(
-    "Bob envoie une ouverture fraîche et une de plus de 72 h (201)",
-    answer.status === 201 && answer.body.stored === 2,
+    "Bob envoie deux ouvertures fraîches (dont un god pack) et une de plus de 72 h (201)",
+    answer.status === 201 && answer.body.stored === 3,
     `${answer.status} ${JSON.stringify(answer.body)}`
   );
 
@@ -281,11 +289,17 @@ async function run() {
   check("un mauvais code secret est refusé (403)", answer.status === 403, answer.status);
 
   // --- POST /picks/friends: the feature ------------------------------------------------------
+  // The worker selects the packs itself from the whole list: Alice has three fresh packs, and all
+  // three come back in the same answer (the board has ten rows).
   const firstDay = await askPicks(carol, [alice.uuid]);
   const firstPick = firstDay.body?.picks?.[0];
+  const firstDayCodes = (firstDay.body?.picks ?? []).map((pick) => pick.code).sort();
   check(
-    "Carol reçoit un pack d'Alice (200, 1 pack)",
-    firstDay.status === 200 && firstDay.body.picks.length === 1,
+    "Carol reçoit les trois packs frais d'Alice (200, 3 packs)",
+    firstDay.status === 200
+      && firstDay.body.picks.length === 3
+      && JSON.stringify(firstDayCodes)
+        === JSON.stringify(["alice-pack-1", "alice-pack-2", "alice-pack-3"]),
     `${firstDay.status} ${JSON.stringify(firstDay.body)}`
   );
   check(
@@ -306,40 +320,44 @@ async function run() {
     firstPick?.code
   );
 
-  const staleOnly = await askPicks(carol, [bob.uuid]);
+  const bobPicks = await askPicks(carol, [bob.uuid]);
+  const bobPicked = bobPicks.body?.picks ?? [];
   check(
     "une ouverture de plus de 72 h n'est jamais proposée",
-    staleOnly.status === 200
-      && staleOnly.body.picks.length === 1
-      && staleOnly.body.picks[0].code === "bob-fresh",
-    JSON.stringify(staleOnly.body.picks)
+    bobPicks.status === 200
+      && bobPicked.length === 2
+      && !bobPicked.some((pick) => pick.code === "bob-stale"),
+    JSON.stringify(bobPicked)
+  );
+  check(
+    "le god pack frais de Bob arrive avant son pack normal",
+    bobPicked.length === 2
+      && bobPicked[0].code === "bob-god"
+      && bobPicked[0].godpack === true
+      && bobPicked[1].code === "bob-fresh"
+      && bobPicked[1].godpack === false,
+    JSON.stringify(bobPicked.map((pick) => ({ code: pick.code, godpack: pick.godpack })))
   );
 
   // --- Le lendemain, 00:00 UTC : le client renvoie les packs qu'il a déjà reçus ---------------
   const seen = [`${alice.uuid}|${firstPick.code}`];
   const secondDay = await askPicks(carol, [alice.uuid], seen);
+  const secondDayCodes = (secondDay.body?.picks ?? []).map((pick) => pick.code);
   check(
-    "le lendemain, le même ami donne un AUTRE pack",
+    "le lendemain, le même ami donne les AUTRES packs frais, jamais celui déjà reçu",
     secondDay.status === 200
-      && secondDay.body.picks.length === 1
-      && secondDay.body.picks[0].code !== firstPick.code,
-    JSON.stringify(secondDay.body.picks)
-  );
-
-  const thirdDay = await askPicks(carol, [alice.uuid], [...seen, `${alice.uuid}|${secondDay.body.picks[0].code}`]);
-  check(
-    "le surlendemain, le dernier pack frais est proposé",
-    thirdDay.status === 200 && thirdDay.body.picks.length === 1,
-    JSON.stringify(thirdDay.body.picks)
+      && secondDayCodes.length === 2
+      && !secondDayCodes.includes(firstPick.code)
+      && new Set(secondDayCodes).size === 2,
+    JSON.stringify(secondDayCodes)
   );
 
   const exhausted = await askPicks(carol, [alice.uuid], [
     ...seen,
-    `${alice.uuid}|${secondDay.body.picks[0].code}`,
-    `${alice.uuid}|${thirdDay.body.picks[0].code}`,
+    ...secondDayCodes.map((code) => `${alice.uuid}|${code}`),
   ]);
   check(
-    "quand tout a été reçu, plus rien n'est proposé (200, 0 pack)",
+    "quand tous les packs frais ont été reçus, plus rien n'est proposé (200, 0 pack)",
     exhausted.status === 200 && exhausted.body.picks.length === 0,
     JSON.stringify(exhausted.body)
   );
@@ -347,8 +365,11 @@ async function run() {
   const twice = await askPicks(carol, [alice.uuid, alice.uuid]);
   const twiceCodes = (twice.body?.picks ?? []).map((pick) => pick.code);
   check(
-    "le même ami tiré deux fois donne deux packs différents",
-    twice.status === 200 && twiceCodes.length === 2 && new Set(twiceCodes).size === 2,
+    "un ami en double n'est compté qu'une fois : ses trois packs frais arrivent",
+    twice.status === 200
+      && twiceCodes.length === 3
+      && JSON.stringify(twiceCodes.slice().sort())
+        === JSON.stringify(["alice-pack-1", "alice-pack-2", "alice-pack-3"]),
     JSON.stringify(twiceCodes)
   );
 
@@ -359,13 +380,46 @@ async function run() {
     JSON.stringify(own.body)
   );
 
+  // --- La liste complète : plus de dix amis, dix packs au maximum ------------------------------
+  // Twelve friends each opened one fresh pack: the worker now reads the whole follow list, where
+  // the old contract only read the ten UUIDs the client had drawn itself.
+  const crowd = [];
+  for (let index = 0; index < 12; index += 1) {
+    const friend = await newPlayer(`friend${index}`);
+    crowd.push(friend);
+    const sent = await upload(friend, [opening(`crowd-pack-${index}`, 1)]);
+    if (sent.status !== 201) {
+      check(`l'ami ${index} envoie son ouverture (201)`, false, `${sent.status}`);
+    }
+  }
+  check(
+    "les douze comptes d'amis sont publiés (POST /cards)",
+    crowd.every((friend) => friend.status === 201),
+    crowd.map((friend) => friend.status).join(",")
+  );
+  const crowdFriends = [
+    ...crowd.map((friend) => friend.uuid),
+    // A duplicate, the player's own UUID and a malformed entry are ignored, never refused.
+    crowd[0].uuid,
+    carol.uuid,
+    "pas-un-uuid",
+  ];
+  const crowdPicks = await askPicks(carol, crowdFriends);
+  const crowdSelected = crowdPicks.body?.picks ?? [];
+  const crowdOwnerIds = new Set(crowd.map((friend) => friend.uuid));
+  check(
+    "la liste complète de douze amis donne dix packs de dix amis différents",
+    crowdPicks.status === 200
+      && crowdSelected.length === 10
+      && new Set(crowdSelected.map((pick) => pick.uuid)).size === 10
+      && crowdSelected.every((pick) => crowdOwnerIds.has(pick.uuid)),
+    `${crowdPicks.status} ${JSON.stringify(crowdSelected.map((pick) => pick.uuid))}`
+  );
+
   // --- Le plafond : dix lignes, deux amis, plus de dix packs disponibles ---------------------
   // Dave opened ten fresh packs and Alice three: thirteen packs for ten rows. The answer must hold
   // exactly ten of them, drawn from those two friends, and never the same pack twice.
-  const capFriends = [
-    ...Array.from({ length: 7 }, () => dave.uuid),
-    ...Array.from({ length: 3 }, () => alice.uuid),
-  ];
+  const capFriends = [dave.uuid, alice.uuid];
   const capped = await askPicks(carol, capFriends);
   const cappedPicks = capped.body?.picks ?? [];
   const cappedCodes = cappedPicks.map((pick) => `${pick.uuid}|${pick.code}`);
@@ -498,6 +552,19 @@ async function run() {
     auth_code: alice.code,
     ids: told.map((pick) => pick.id),
   });
+  // Taken from Alice's pack above: even with an EMPTY `seen`, the server excludes it through its
+  // `booster_picks` row (picker + code), so a pack already picked from never comes back.
+  const afterPick = await askPicks(carol, [alice.uuid], []);
+  const afterPickCodes = (afterPick.body?.picks ?? []).map((pick) => pick.code);
+  check(
+    "un pack déjà pioché n'est plus proposé, même sans seen (200, 2 packs restants)",
+    afterPick.status === 200
+      && afterPickCodes.length === 2
+      && !afterPickCodes.includes(firstPick.code)
+      && new Set(afterPickCodes).size === 2,
+    `${afterPick.status} ${JSON.stringify(afterPickCodes)}`
+  );
+
   check(
     "la pioche marquée comme vue est retirée de la lecture",
     acked.status === 200 && acked.body.read === 1,
@@ -544,7 +611,7 @@ if (failed > 0) {
   console.log(`${failed} échec(s).`);
 }
 console.log(
-      `Comptes créés : "${OPTIONS.prefix} ${RUN} …". Nettoyage ciblé : ` +
+      `Comptes créés : "${OPTIONS.prefix}_${RUN}_…". Nettoyage ciblé : ` +
     "sql/schema/admin/clean_testuserbdd_accounts.sql " +
     "(il supprime les pseudos qui contiennent TESTUSERBDD)"
 );
