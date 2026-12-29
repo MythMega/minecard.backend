@@ -66,23 +66,27 @@ ouvertures à chaque envoi et au démarrage (l'écriture est idempotente).
 }
 ```
 
-- `friends` : les amis tirés par le client (le même peut apparaître plusieurs fois : deux lignes
-  peuvent venir du même joueur, jamais du même pack). Dix au maximum, comme les lignes du plateau :
-  une liste plus longue est **tronquée** à dix entrées, jamais refusée (perdre les packs pour un
-  client trop généreux serait le mauvais échange). Seule une valeur qui n'est pas une liste donne
-  un 400.
+- `friends` : **toute la liste d'amis du client** (les UUID seulement). Les doublons, le propre UUID
+  du joueur et les entrées qui ne sont pas des UUID sont ignorés ; la liste est tronquée à 100
+  entrées (la limite du jeu), jamais refusée. Seule une valeur qui n'est pas une liste donne un 400.
 - `seen` : les identifiants `<uuid>|<code>` des packs déjà reçus pendant les cinq derniers jours.
 - `preferred_set` (facultatif) : l'extension choisie par le joueur dans Paramètres › Jeu. Ce n'est
-  pas un filtre : pour chaque ami, le tirage se fait parmi ses packs frais **de cette extension**
-  s'il en a un, et parmi tous les autres sinon. Un ami qui n'a rien ouvert dans cette extension
-  donne quand même un pack, donc la préférence ne peut jamais vider la réponse ; une valeur
-  inutilisable est ignorée (pas de refus), parce que perdre la réponse entière pour une préférence
-  serait le mauvais échange. Une requête sans le champ se comporte exactement comme avant.
-- Pour chaque ami : les **dix dernières ouvertures de moins de 72 h**, moins celles déjà reçues,
-  moins celles déjà tirées dans cette réponse ; une est tirée au hasard. Un ami sans pack frais
-  n'apporte simplement rien, et le client garde un pack auto-généré à cette ligne.
+  pas un filtre : pour chaque ami, le premier pack tiré vient de ses packs frais **de cette
+  extension** s'il en a un, et les suivants de tous ses autres packs. Un ami qui n'a rien ouvert
+  dans cette extension donne quand même un pack, donc la préférence ne peut jamais vider la
+  réponse ; une valeur inutilisable est ignorée (pas de refus), parce que perdre la réponse
+  entière pour une préférence serait le mauvais échange. Une requête sans le champ se comporte
+  exactement comme avant.
+- Le worker lit les **dix dernières ouvertures de moins de 72 h de chaque ami**, moins celles déjà
+  reçues (`seen`), moins celles où ce client a déjà pioché une carte (`booster_picks`, clé
+  `picker_uuid` + `code`).
+- Sélection : les **god packs** disponibles passent en premier (autant que possible, jamais deux
+  fois le même pack). Les lignes restantes sont remplies par tours : à chaque tour, un pack tiré
+  au hasard chez chaque ami qui en a encore, jusqu'à dix packs ou plus rien à proposer. Un ami
+  avec plusieurs packs frais peut donc remplir plusieurs lignes quand les autres n'ont plus rien.
+  Un ami sans pack frais n'apporte simplement rien, et le client garde un pack auto-généré.
 - Réponse : `{ "picks": [{ "uuid", "username", "avatar", "code", "set_id", "opened_at", "godpack",
-  "cards" }], "max_age_hours": 72 }`.
+  "cards" }], "max_age_hours": 72 }`, god packs en tête.
 
 ## Ce que l'on a pioché (et l'XP des deux côtés)
 
@@ -136,9 +140,10 @@ viennent de `cards`, que le joueur a déjà publiée.
 
 `js/business/FriendPickManager.js` :
 
-- choisit dix amis au hasard dans la liste suivie (répétitions autorisées) au premier chargement du
-  jour, envoie la liste, les packs déjà reçus et l'extension préférée (`preferred_set`), et **écrit
-  le résultat dans la sauvegarde** (`user_state["friendPicks"]`) ;
+- envoie **toute la liste suivie** (les UUID seulement), les packs déjà reçus et l'extension
+  préférée (`preferred_set`) au premier chargement du jour, et **écrit le résultat dans la
+  sauvegarde** (`user_state["friendPicks"]`) ; le worker choisit lui-même les dix packs parmi les
+  amis, god packs en premier ;
 - garde les codes des packs reçus **cinq jours** et les renvoie au worker, pour ne pas les revoir ;
 - envoie au worker les dix dernières ouvertures locales, au démarrage et après chaque ouverture ;
 - publie `FRIEND_PICKS_UPDATED`, ce qui déclenche une **sauvegarde automatique** (désactivable avec

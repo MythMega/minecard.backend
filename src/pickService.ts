@@ -15,21 +15,27 @@
  *   the ten most recent of an account are kept.
  *
  * WHAT A FRIEND PICK IS
- *   `POST /picks/friends` receives the friend UUIDs the client drew (the same one
- *   may come up twice), plus the `uuid|code` identifiers of the packs that client
- *   already received in the last five days. For each friend, the last ten
- *   openings younger than 72 h are read; the ones already received are dropped,
- *   two picks can never be the same pack, and one is drawn at random among what
- *   is left. A friend with nothing fresh simply contributes nothing, and the
+ *   `POST /picks/friends` receives the whole follow list of the client (just the
+ *   UUIDs), plus the `uuid|code` identifiers of the packs that client already
+ *   received in the last five days. The worker selects up to ten packs among the
+ *   fresh openings of those friends: those younger than 72 h, the ones already
+ *   received, and the packs this client already took a card from (`booster_picks`)
+ *   are dropped. A friend with nothing fresh simply contributes nothing, and the
  *   client keeps an auto-generated pack in that row instead.
+ *
+ * THE GOD PACKS COME FIRST
+ *   A pack whose opening was flagged `godpack` is placed before every normal pack
+ *   of the answer, as long as the client never received it nor picked from it.
+ *   The remaining rows are filled by drawing, round after round, one pack per
+ *   friend at random: a friend who has several fresh packs can fill several rows
+ *   when the others have none left, and every row is a different pack.
  *
  * THE PREFERRED EXTENSION
  *   The body may carry `preferred_set`, the extension the player chose in the
- *   settings. It is a hint, never a filter: for each friend the draw happens
- *   among the fresh packs of that extension when the friend opened one, and
- *   among all of them otherwise. A friend who never opened it still gives a
- *   pack, and a client that does not send the field gets exactly the previous
- *   behaviour.
+ *   settings. It is a hint, never a filter: when a friend has fresh packs of that
+ *   extension, the first pack drawn from them comes from it, and the others from
+ *   their remaining packs. A friend who never opened it still gives a pack, and a
+ *   client that does not send the field gets exactly the previous behaviour.
  *
  * HOW A PICK IS PAID
  *   An opening is stored with the rarity of each of its cards, and a pick is paid
@@ -63,6 +69,17 @@ export const OPENINGS_KEPT_PER_ACCOUNT = 10;
 
 /** Maximum number of friend packs one request may return (the board has ten rows). */
 export const FRIEND_PICKS_MAX = 10;
+
+/**
+ * Maximum number of friend UUIDs one request may carry.
+ *
+ * The client sends its whole follow list, and the game caps that list at 100 players: the same
+ * ceiling keeps every `IN (...)` query of the request inside the bound parameters of D1.
+ */
+export const FRIENDS_LIST_MAX = 100;
+
+/** Number of friend UUIDs bound in one openings query (D1 caps the bound parameters of a query). */
+const FRIEND_READ_BATCH = 80;
 
 /** Maximum age of a pack a friend pick may take, in hours. */
 export const FRIEND_PICK_MAX_AGE_HOURS = 72;
@@ -118,13 +135,25 @@ interface TakenRow {
   picked_at: string;
 }
 
-/** One stored opening row. */
+/** One stored opening row, with the owner it was read for. */
 interface OpeningRow {
+  uuid: string;
   code: string;
   set_id: string;
   opened_at: string;
   godpack: number;
   cards: string;
+}
+
+/**
+ * Fresh packs of one friend, split by the preferred extension.
+ *
+ * `preferred` is drawn first and `other` only once it is empty, so the preference is honoured
+ * without ever wasting a friend's remaining packs when the board still has rows to fill.
+ */
+interface CandidatePool {
+  preferred: OpeningRow[];
+  other: OpeningRow[];
 }
 
 /** Identity of a player, read from its published card. */
@@ -290,9 +319,9 @@ function normalizeOpenings(value: unknown): SentOpening[] | null {
 /**
  * Normalizes the friend UUIDs of a request.
  *
- * The same friend may appear twice on purpose: the client draws ten friends and
- * two rows may come from the same player, as long as they are two different
- * packs. Duplicates are kept, the cap and the shape are not.
+ * The client sends its whole follow list: duplicates, malformed entries and the player's own UUID
+ * are dropped, and the list is capped at `FRIENDS_LIST_MAX`. An entry that is not a UUID can never
+ * be an owner of openings, so it is not worth a query either.
  *
  * @param {unknown} value - Raw `friends` field.
  * @param {string} ownUuid - UUID of the player asking (never a source).
@@ -300,10 +329,17 @@ function normalizeOpenings(value: unknown): SentOpening[] | null {
  */
 function normalizeFriends(value: unknown, ownUuid: string): string[] | null {
   if (!Array.isArray(value)) return null;
-  return value
-    .map((uuid) => (typeof uuid === "string" ? uuid.trim().toLowerCase() : ""))
-    .filter((uuid) => uuid !== "" && uuid !== ownUuid)
-    .slice(0, FRIEND_PICKS_MAX);
+  const kept: string[] = [];
+  const known = new Set<string>();
+  for (const raw of value) {
+    if (kept.length >= FRIENDS_LIST_MAX) break;
+    const uuid = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (uuid === "" || uuid === ownUuid || known.has(uuid)) continue;
+    if (!UUID_PATTERN.test(uuid)) continue;
+    known.add(uuid);
+    kept.push(uuid);
+  }
+  return kept;
 }
 
 /**
@@ -432,29 +468,142 @@ async function insertOpenings(
 }
 
 /**
- * Reads the openings of one player that are still fresh.
+ * Reads the fresh openings of every requested friend, in batches.
+ *
+ * A pack this client already took a card from (`booster_picks` keyed by picker and code) is not a
+ * candidate any more, whatever its age or its god-pack flag: the pick is already paid on both
+ * sides of the friendship. The `NOT EXISTS` keeps that filter inside the same query, so a large
+ * follow list stays one round trip per batch.
  *
  * @param {D1Database} db - D1 binding.
- * @param {string} uuid - Player UUID.
+ * @param {string[]} friendUuids - Friend UUIDs.
  * @param {string} cutoff - Oldest acceptable `opened_at`, as an ISO timestamp.
- * @returns {Promise<OpeningRow[]>} The rows, newest first.
+ * @param {string} pickerUuid - UUID of the player asking (the picks already made by them).
+ * @returns {Promise<OpeningRow[]>} The rows, not ordered across friends.
  */
-async function readRecentOpenings(
+async function readRecentOpeningsForFriends(
   db: D1Database,
-  uuid: string,
-  cutoff: string
+  friendUuids: string[],
+  cutoff: string,
+  pickerUuid: string
 ): Promise<OpeningRow[]> {
-  const result = await db
-    .prepare(
-      `SELECT code, set_id, opened_at, godpack, cards
-       FROM booster_openings
-       WHERE uuid = ? AND opened_at >= ?
-       ORDER BY opened_at DESC, code DESC
-       LIMIT ${OPENINGS_KEPT_PER_ACCOUNT}`
-    )
-    .bind(uuid, cutoff)
-    .all<OpeningRow>();
-  return result?.results ?? [];
+  const rows: OpeningRow[] = [];
+  for (let start = 0; start < friendUuids.length; start += FRIEND_READ_BATCH) {
+    const batch = friendUuids.slice(start, start + FRIEND_READ_BATCH);
+    if (batch.length === 0) continue;
+    const placeholders = batch.map(() => "?").join(", ");
+    const result = await db
+      .prepare(
+        `SELECT o.uuid, o.code, o.set_id, o.opened_at, o.godpack, o.cards
+         FROM booster_openings o
+         WHERE o.uuid IN (${placeholders})
+           AND o.opened_at >= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM booster_picks p
+             WHERE p.picker_uuid = ? AND p.code = o.code
+           )
+         ORDER BY o.opened_at DESC, o.code DESC`
+      )
+      .bind(...batch, cutoff, pickerUuid)
+      .all<OpeningRow>();
+    rows.push(...(result?.results ?? []));
+  }
+  return rows;
+}
+
+/**
+ * Splits the fresh packs of one friend for the preferred extension.
+ *
+ * @param {OpeningRow[]} rows - Fresh packs of one friend.
+ * @param {string} preferredSet - Preferred extension, or an empty string.
+ * @returns {CandidatePool} The packs of the preferred extension, then the others.
+ */
+function buildCandidatePool(rows: OpeningRow[], preferredSet: string): CandidatePool {
+  if (preferredSet === "") return { preferred: [], other: [...rows] };
+  return {
+    preferred: rows.filter((row) => row.set_id === preferredSet),
+    other: rows.filter((row) => row.set_id !== preferredSet),
+  };
+}
+
+/**
+ * Draws one pack from a friend's pool, preferring the preferred extension while it has one.
+ *
+ * @param {CandidatePool} pool - Packs left for that friend (mutated: the drawn pack is removed).
+ * @returns {OpeningRow|null} The pack, or null when the friend has nothing left.
+ */
+function takeFromPool(pool: CandidatePool): OpeningRow | null {
+  const source = pool.preferred.length > 0 ? pool.preferred : pool.other;
+  if (source.length === 0) return null;
+  return source.splice(Math.floor(Math.random() * source.length), 1)[0];
+}
+
+/**
+ * Shuffles a list in place with the Fisher-Yates algorithm.
+ *
+ * @param {T[]} list - List to shuffle.
+ * @returns {T[]} The same list, shuffled.
+ */
+function shuffle<T>(list: T[]): T[] {
+  for (let index = list.length - 1; index > 0; index -= 1) {
+    const target = Math.floor(Math.random() * (index + 1));
+    [list[index], list[target]] = [list[target], list[index]];
+  }
+  return list;
+}
+
+/**
+ * Draws packs from a set of per-friend pools, one friend per round.
+ *
+ * Every round visits the friends in a random order and takes one pack from each friend who has
+ * one left, until the board is full or every pool is empty. That keeps the answer diverse (one
+ * pack per friend first) while still letting a single friend fill the remaining rows when nobody
+ * else has a fresh pack.
+ *
+ * @param {Map<string, CandidatePool>} pools - Packs left per friend (mutated).
+ * @param {SelectedPick[]} selected - Packs already chosen (mutated).
+ * @param {Set<string>} drawn - `uuid|code` identifiers already chosen (mutated).
+ * @returns {void}
+ */
+function drawRounds(
+  pools: Map<string, CandidatePool>,
+  selected: SelectedPick[],
+  drawn: Set<string>
+): void {
+  const order = shuffle(Array.from(pools.keys()));
+  let drew = true;
+  while (selected.length < FRIEND_PICKS_MAX && drew) {
+    drew = false;
+    for (const friend of order) {
+      if (selected.length >= FRIEND_PICKS_MAX) break;
+      const pool = pools.get(friend);
+      if (!pool) continue;
+      const row = takeFromPool(pool);
+      if (!row) continue;
+      const key = `${friend}|${row.code}`;
+      if (drawn.has(key)) continue;
+      drawn.add(key);
+      selected.push({
+        uuid: friend,
+        code: row.code,
+        set_id: row.set_id,
+        opened_at: row.opened_at,
+        godpack: row.godpack === 1,
+        cards: parseCards(row.cards),
+      });
+      drew = true;
+    }
+  }
+}
+
+/** One pack chosen for the answer, before the identity of its owner is read. */
+interface SelectedPick {
+  uuid: string;
+  code: string;
+  set_id: string;
+  opened_at: string;
+  godpack: boolean;
+  cards: string[];
 }
 
 /**
@@ -487,19 +636,6 @@ async function readIdentities(
     if (typeof row?.uuid === "string") identities[row.uuid] = row;
   });
   return identities;
-}
-
-/**
- * Draws one entry at random from a list.
- *
- * `Math.random()` is enough here: the pick is not a security decision, and the
- * client stores what it received for the rest of the day.
- *
- * @param {T[]} list - Candidates.
- * @returns {T} One of them.
- */
-function drawOne<T>(list: T[]): T {
-  return list[Math.floor(Math.random() * list.length)];
 }
 
 /**
@@ -541,10 +677,11 @@ async function uploadOpenings(
 }
 
 /**
- * `POST /picks/friends` - draws one fresh pack per requested friend.
+ * `POST /picks/friends` - selects up to ten fresh packs among the friends sent by the client.
  *
- * `preferred_set` narrows each friend's draw to that extension when the friend has a fresh pack
- * there; it is optional, never required and never refused.
+ * The available god packs come first; the remaining rows are drawn round after round, one pack per
+ * friend at random, until ten packs are picked or no fresh pack is left. `preferred_set` is a
+ * hint: a friend's packs of that extension are drawn first, the others fill what is left.
  *
  * @param {D1Database} db - D1 binding.
  * @param {Record<string, unknown>} body - Request body.
@@ -569,7 +706,7 @@ async function friendPicks(
       body: {
         error:
           `Le champ 'friends' doit être une liste d'UUID ; les entrées au-delà de ` +
-          `${FRIEND_PICKS_MAX} sont ignorées.`,
+          `${FRIENDS_LIST_MAX} sont ignorées.`,
       },
     };
   }
@@ -587,45 +724,39 @@ async function friendPicks(
   const deletedFriends = await deletedAccountsAmong(db, friends);
   const activeFriends = friends.filter((friend) => !deletedFriends.has(friend));
 
-  // `uuid|code` already offered by THIS answer: two rows for the same friend must
-  // never show the same pack twice.
-  const taken = new Set<string>();
-  const picks: Array<{
-    uuid: string;
-    code: string;
-    set_id: string;
-    opened_at: string;
-    godpack: boolean;
-    cards: string[];
-  }> = [];
-
-  for (const friend of activeFriends) {
-    if (picks.length >= FRIEND_PICKS_MAX) break;
-    const rows = await readRecentOpenings(db, friend, cutoff);
-    const candidates = rows.filter((row) => {
-      const key = `${friend}|${row.code}`;
-      return !seen.has(key) && !taken.has(key) && parseCards(row.cards).length > 0;
-    });
-    if (candidates.length === 0) continue;
-
-    // The extension the player asked for, when that friend recently opened one: the draw is
-    // narrowed to it so the board really shows what the settings promise. A friend with no such
-    // pack still gives one of theirs, so the preference can never empty the answer.
-    const preferred =
-      preferredSet === ""
-        ? []
-        : candidates.filter((candidate) => candidate.set_id === preferredSet);
-    const row = drawOne(preferred.length > 0 ? preferred : candidates);
-    taken.add(`${friend}|${row.code}`);
-    picks.push({
-      uuid: friend,
-      code: row.code,
-      set_id: row.set_id,
-      opened_at: row.opened_at,
-      godpack: row.godpack === 1,
-      cards: parseCards(row.cards),
-    });
+  // The packs of the follow list are read in batches, without the ones this client already took a
+  // card from and without the ones it received in the last five days.
+  const rows = await readRecentOpeningsForFriends(db, activeFriends, cutoff, uuid);
+  const byFriend = new Map<string, OpeningRow[]>();
+  for (const row of rows) {
+    const key = `${row.uuid}|${row.code}`;
+    if (seen.has(key)) continue;
+    if (parseCards(row.cards).length === 0) continue;
+    const list = byFriend.get(row.uuid) ?? [];
+    if (list.length < OPENINGS_KEPT_PER_ACCOUNT) list.push(row);
+    byFriend.set(row.uuid, list);
   }
+
+  // God packs have their own pools, drawn first: a fresh god pack of a friend always lands in the
+  // answer before any normal pack, and never twice.
+  const godPools = new Map<string, CandidatePool>();
+  const normalPools = new Map<string, CandidatePool>();
+  for (const [friend, list] of byFriend) {
+    const godpacks = list.filter((row) => row.godpack === 1);
+    const normal = list.filter((row) => row.godpack !== 1);
+    if (godpacks.length > 0) {
+      godPools.set(friend, buildCandidatePool(godpacks, preferredSet));
+    }
+    if (normal.length > 0) {
+      normalPools.set(friend, buildCandidatePool(normal, preferredSet));
+    }
+  }
+
+  // `uuid|code` already offered by THIS answer: two rows must never show the same pack twice.
+  const drawn = new Set<string>();
+  const picks: SelectedPick[] = [];
+  drawRounds(godPools, picks, drawn);
+  drawRounds(normalPools, picks, drawn);
 
   const identities = await readIdentities(
     db,

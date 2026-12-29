@@ -76,9 +76,10 @@ function row(code, ageHours, setId = "A1") {
  * @param {string|null} [options.authCode=AUTH_CODE] - Code stored for the account.
  * @param {Record<string, object[]>} [options.openings={}] - Rows per player UUID.
  * @param {object[]} [options.cards=[]] - Published cards (pseudo and avatar).
+ * @param {Record<string, string[]>} [options.picked={}] - Codes each picker already took a card from.
  * @returns {{statements: Array<{sql: string, values: unknown[]}>, prepare: Function}} The fake.
  */
-function fakeDb({ authCode = AUTH_CODE, openings = {}, cards = [] } = {}) {
+function fakeDb({ authCode = AUTH_CODE, openings = {}, cards = [], picked = {} } = {}) {
   const statements = [];
   return {
     statements,
@@ -97,6 +98,23 @@ function fakeDb({ authCode = AUTH_CODE, openings = {}, cards = [] } = {}) {
         },
         async all() {
           if (/FROM booster_openings/.test(sql)) {
+            if (/FROM booster_picks/.test(sql)) {
+              // The friend-picks read: batch UUIDs, then the cutoff and the picker UUID.
+              const values = record.values;
+              const cutoff = values[values.length - 2];
+              const picker = values[values.length - 1];
+              const wanted = new Set(values.slice(0, -2));
+              const takenByPicker = new Set(picked[picker] ?? []);
+              const results = [];
+              for (const uuid of wanted) {
+                for (const entry of openings[uuid] ?? []) {
+                  if (entry.opened_at < cutoff) continue;
+                  if (takenByPicker.has(entry.code)) continue;
+                  results.push({ ...entry, uuid });
+                }
+              }
+              return { results };
+            }
             const [uuid, cutoff] = record.values;
             return {
               results: (openings[uuid] ?? []).filter((entry) => entry.opened_at >= cutoff),
@@ -447,8 +465,9 @@ test("a friend pick reads the ten newest openings younger than 72 hours", async 
   assert.equal(result.body.max_age_hours, FRIEND_PICK_MAX_AGE_HOURS);
 
   const read = db.statements.find((statement) => /FROM booster_openings/.test(statement.sql));
-  assert.match(read.sql, new RegExp(`LIMIT ${OPENINGS_KEPT_PER_ACCOUNT}`));
-  const age = (Date.now() - Date.parse(read.values[1])) / 3_600_000;
+  assert.match(read.sql, /o\.opened_at >= \?/);
+  const cutoff = read.values[read.values.length - 2];
+  const age = (Date.now() - Date.parse(cutoff)) / 3_600_000;
   assert.ok(
     Math.abs(age - FRIEND_PICK_MAX_AGE_HOURS) < 0.1,
     `the query must cut at ${FRIEND_PICK_MAX_AGE_HOURS} h, not ${age} h`
@@ -503,7 +522,7 @@ test("a pick carries the pseudo and the avatar of its player", async () => {
   assert.equal(result.body.picks[0].avatar, "assets/img/profile/a.png");
 });
 
-test("at most ten packs are drawn, one per requested friend", async () => {
+test("ten packs are selected among the whole list of friends", async () => {
   const openings = {};
   const friends = [];
   for (let index = 0; index < FRIEND_PICKS_MAX + 2; index += 1) {
@@ -520,10 +539,12 @@ test("at most ten packs are drawn, one per requested friend", async () => {
   );
 
   assert.equal(FRIEND_PICKS_MAX, 10, "the Mine Pick board holds ten rows");
+  assert.equal(result.status, 200);
   assert.equal(result.body.picks.length, FRIEND_PICKS_MAX);
-  // The extra friends were never even read.
+  // Every row comes from a different friend, and the whole list was read in one batch query.
+  assert.equal(new Set(result.body.picks.map((pick) => pick.uuid)).size, FRIEND_PICKS_MAX);
   const reads = db.statements.filter((statement) => /FROM booster_openings/.test(statement.sql));
-  assert.equal(reads.length, FRIEND_PICKS_MAX);
+  assert.equal(reads.length, 1);
 });
 
 test("a friend pick needs the secret code, and only POST reaches the routes", async () => {
@@ -556,9 +577,9 @@ test("a friend pick needs the secret code, and only POST reaches the routes", as
   assert.equal(other, null);
 });
 
-test("a friend drawn ten times brings ten different packs", async () => {
-  // The client draws each row on its own, so the same friend can fill the whole board: every row
-  // must still be a DIFFERENT draw of that friend's packs, never the same one repeated.
+test("one friend with enough packs fills the board with different packs", async () => {
+  // Round after round, the same friend fills the rows nobody else could fill, never twice with
+  // the same pack.
   const openings = {
     [FRIEND]: Array.from({ length: FRIEND_PICKS_MAX }, (_value, index) => row(`code-${index}`, 1)),
   };
@@ -568,7 +589,7 @@ test("a friend drawn ten times brings ten different packs", async () => {
     request("/picks/friends", {
       uuid: UUID,
       auth_code: AUTH_CODE,
-      friends: Array.from({ length: FRIEND_PICKS_MAX }, () => FRIEND),
+      friends: [FRIEND],
       seen: [],
     }),
     db,
@@ -585,9 +606,56 @@ test("a friend drawn ten times brings ten different packs", async () => {
   );
 });
 
-test("a preferred extension narrows the draw of a friend who opened one", async () => {
-  // Both packs are fresh, and the one of the preferred extension is the OLDER of the two: only the
-  // preference can explain why it comes back.
+test("a fresh god pack comes before every normal pack", async () => {
+  const godpack = { ...row("god-pack", 3), godpack: 1 };
+  const db = fakeDb({
+    openings: {
+      [FRIEND]: [row("normal-a", 1), row("normal-b", 1)],
+      [OTHER_FRIEND]: [godpack],
+    },
+  });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", {
+      uuid: UUID,
+      auth_code: AUTH_CODE,
+      friends: [FRIEND, OTHER_FRIEND],
+      seen: [],
+    }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, 3);
+  assert.equal(result.body.picks[0].code, "god-pack");
+  assert.equal(result.body.picks[0].godpack, true);
+  assert.ok(result.body.picks.slice(1).every((pick) => pick.godpack === false));
+});
+
+test("a pack the client already picked a card from is never offered again", async () => {
+  const db = fakeDb({
+    openings: { [FRIEND]: [row("already-picked", 1), row("still-fresh", 1)] },
+    picked: { [UUID]: ["already-picked"] },
+  });
+
+  const result = await handlePickRequest(
+    request("/picks/friends", { uuid: UUID, auth_code: AUTH_CODE, friends: [FRIEND], seen: [] }),
+    db,
+    "/picks/friends"
+  );
+
+  assert.equal(result.status, 200);
+  assert.equal(result.body.picks.length, 1);
+  assert.equal(result.body.picks[0].code, "still-fresh");
+  const read = db.statements.find((statement) => /FROM booster_openings/.test(statement.sql));
+  assert.match(read.sql, /NOT EXISTS/);
+  assert.match(read.sql, /FROM booster_picks/);
+  assert.equal(read.values[read.values.length - 1], UUID);
+});
+
+test("a preferred extension is drawn first for a friend who opened one", async () => {
+  // Both packs are fresh: the preferred one is drawn first, then the other fills a remaining row.
   const db = fakeDb({ openings: { [FRIEND]: [row("a1-pack", 5, "A1"), row("a2-pack", 1, "A2")] } });
 
   const result = await handlePickRequest(
@@ -603,9 +671,10 @@ test("a preferred extension narrows the draw of a friend who opened one", async 
   );
 
   assert.equal(result.status, 200);
-  assert.equal(result.body.picks.length, 1);
+  assert.equal(result.body.picks.length, 2);
   assert.equal(result.body.picks[0].code, "a2-pack");
   assert.equal(result.body.picks[0].set_id, "A2");
+  assert.equal(result.body.picks[1].code, "a1-pack");
 });
 
 test("a friend without the preferred extension still gives a pack", async () => {
