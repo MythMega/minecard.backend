@@ -73,7 +73,7 @@ const MAX_YEAR = 9999;
 export const RECAP_SCHEDULE = {
   firstYear: 2026,
   startMonth: 12,
-  startDay: 15,
+  startDay: 19,
   endMonth: 12,
   endDay: 31,
 } as const;
@@ -243,7 +243,7 @@ export interface SharedRecapStats {
     titleText?: string;
     icon?: string;
     photo?: string;
-    level?: number;
+    level?: number | null;
     progress?: number;
   };
   counters?: Record<string, unknown>;
@@ -882,6 +882,104 @@ async function readSharedRecap(request: Request, db: D1Database): Promise<Respon
   }
 }
 
+/** Day pattern of a recap period bound. */
+const RECAP_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Tells whether a value is a plain JSON object.
+ *
+ * @param {unknown} value - Value to test.
+ * @returns {boolean} True for an object that is not null and not an array.
+ */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Tells whether a value is a real `YYYY-MM-DD` day inside one recap year.
+ *
+ * @param {unknown} value - Day to test.
+ * @param {number} year - Recap year.
+ * @returns {boolean} True when the day exists and belongs to the year.
+ */
+function isDayInRecapYear(value: unknown, year: number): value is string {
+  if (typeof value !== "string" || !RECAP_DAY_PATTERN.test(value)) return false;
+  if (value < `${year}-01-01` || value > `${year}-12-31`) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * Checks that a shared stats document does not contradict the year it is published under.
+ *
+ * The server owns the envelope (`version`, `year`, `generatedAt`), but overwriting a lie still
+ * stores it beside the real year: a body that labels itself 1999 under 2026, or a period that
+ * reaches January of the next year, is refused instead of silently accepted. The displayed
+ * statistics stay open (a new one needs no worker change); their known shapes are checked.
+ *
+ * @param {unknown} stats - `stats` field of the share body.
+ * @param {number} year - Recap year the body is published under.
+ * @returns {string|null} The refusal message, or null when the document is consistent.
+ */
+function validateSharedStats(stats: unknown, year: number): string | null {
+  if (!isPlainRecord(stats)) return "Le champ 'stats' est requis.";
+  if (stats.year !== undefined && stats.year !== year) {
+    return "L'année du document ne correspond pas à l'année partagée.";
+  }
+  if (stats.period !== undefined && stats.period !== null) {
+    if (!isPlainRecord(stats.period)) return "La période du récapitulatif est invalide.";
+    const { from, to } = stats.period;
+    if (!isDayInRecapYear(from, year) || !isDayInRecapYear(to, year) || from > to) {
+      return "La période du récapitulatif doit rester dans l'année partagée.";
+    }
+  }
+  if (stats.profile !== undefined) {
+    if (!isPlainRecord(stats.profile)) {
+      return "Le profil du récapitulatif est invalide.";
+    }
+    const profile = stats.profile;
+    const textFields = ["name", "title", "titleText", "icon", "photo"];
+    if (textFields.some((field) => profile[field] !== undefined && typeof profile[field] !== "string")) {
+      return "Un champ texte du profil du récapitulatif est invalide.";
+    }
+    const { level, progress } = profile;
+    if (
+      level !== undefined &&
+      level !== null &&
+      (!Number.isInteger(level) || (level as number) <= 0)
+    ) {
+      return "Le niveau du profil du récapitulatif est invalide.";
+    }
+    if (
+      progress !== undefined &&
+      (typeof progress !== "number" ||
+        !Number.isFinite(progress) ||
+        progress < 0 ||
+        progress > 1)
+    ) {
+      return "La progression du profil du récapitulatif est invalide.";
+    }
+  }
+  if (stats.counters !== undefined && !isPlainRecord(stats.counters)) {
+    return "Les compteurs du récapitulatif sont invalides.";
+  }
+  if (stats.friends !== undefined) {
+    if (
+      !Array.isArray(stats.friends) ||
+      stats.friends.length > 5 ||
+      !stats.friends.every(isPlainRecord)
+    ) {
+      return "La liste d'amis du récapitulatif est invalide.";
+    }
+  }
+  if (stats.stars !== undefined) {
+    if (!Number.isInteger(stats.stars) || (stats.stars as number) < 0) {
+      return "Le nombre d'étoiles du récapitulatif est invalide.";
+    }
+  }
+  return null;
+}
+
 /**
  * `POST /yearlyrecap/share` - publishes the personal recap of one year.
  *
@@ -924,10 +1022,11 @@ async function writeSharedRecap(
     return jsonResponse({ error: "Paramètre 'year' invalide." }, 400, PUBLIC_HEADERS);
   }
 
-  const stats = body.stats;
-  if (!stats || typeof stats !== "object" || Array.isArray(stats)) {
-    return jsonResponse({ error: "Le champ 'stats' est requis." }, 400, PUBLIC_HEADERS);
+  const statsError = validateSharedStats(body.stats, year);
+  if (statsError !== null) {
+    return jsonResponse({ error: statsError }, 400, PUBLIC_HEADERS);
   }
+  const stats = body.stats as Record<string, unknown>;
 
   try {
     if (!(await authenticateForWrite(db, uuid, authCode))) {
@@ -952,7 +1051,8 @@ async function writeSharedRecap(
   let payload: string;
   try {
     // The server owns the envelope: a client cannot label its document with another format
-    // version or another year. Only the displayed statistics come from the body.
+    // version or another year. Only the displayed statistics come from the body, after
+    // `validateSharedStats` checked that they do not contradict the year.
     payload = JSON.stringify({ ...stats, version: 1, year, generatedAt });
   } catch (error) {
     console.error("Shared yearly recap payload cannot be serialized:", error);

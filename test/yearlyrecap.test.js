@@ -347,7 +347,7 @@ test("a second share of the same year updates the row instead of accumulating on
     body: shareBody({
       stats: {
         version: 99,
-        year: 1999,
+        year: 2026,
         profile: { name: "Alex" },
         counters: { boosters: 43 },
       },
@@ -369,7 +369,10 @@ test("a second share of the same year updates the row instead of accumulating on
   // 2026 is open is refused (see the window test below).
   const third = await call(db, "/yearlyrecap/share", {
     method: "POST",
-    body: shareBody({ year: 2027 }),
+    body: shareBody({
+      year: 2027,
+      stats: { ...shareBody().stats, year: 2027 },
+    }),
     nowMs: Date.UTC(2027, 11, 20, 12, 0, 0),
   });
   assert.equal(third.status, 200);
@@ -404,7 +407,10 @@ test("the share is refused outside every window and for a year not opened yet", 
   // A year the window has not opened cannot be published, even while an open window runs.
   const future = await call(db, "/yearlyrecap/share", {
     method: "POST",
-    body: shareBody({ year: 2027 }),
+    body: shareBody({
+      year: 2027,
+      stats: { ...shareBody().stats, year: 2027 },
+    }),
   });
   assert.equal(future.status, 403);
   assert.equal(recaps.size, 0);
@@ -431,12 +437,13 @@ test("the share is refused outside every window and for a year not opened yet", 
 test("the window helpers mirror the schedule of the game configuration", () => {
   const open = openRecapWindowAt(OPEN_WINDOW_MS);
   assert.equal(open.year, 2026);
-  assert.equal(new Date(open.start).toISOString(), "2026-12-15T00:00:00.000Z");
+  assert.equal(new Date(open.start).toISOString(), "2026-12-19T00:00:00.000Z");
   // The whole closing day belongs to the window.
   assert.equal(new Date(open.end).toISOString(), "2026-12-31T23:59:59.999Z");
   assert.deepEqual(windowForRecapYear(2026), open);
 
-  assert.equal(openRecapWindowAt(Date.UTC(2026, 11, 14, 23, 59, 59)), null);
+  assert.equal(openRecapWindowAt(Date.UTC(2026, 11, 18, 23, 59, 59)), null);
+  assert.equal(openRecapWindowAt(Date.UTC(2026, 11, 19))?.year, 2026);
   assert.equal(openRecapWindowAt(Date.UTC(2027, 0, 1)), null);
   assert.equal(openRecapWindowAt(0), null);
 
@@ -468,6 +475,100 @@ test("the write refuses a wrong code, a malformed pair and an unknown stats shap
     assert.equal(refused.status, 400, JSON.stringify(refused.body));
   }
   assert.equal(recaps.size, 0);
+});
+
+test("the write refuses stats that contradict the shared year", async () => {
+  const { db, users, recaps } = recapDb();
+  users.set(OWNER, AUTH_CODE);
+  const first = await call(db, "/yearlyrecap/share", { method: "POST", body: shareBody() });
+  assert.equal(first.status, 200);
+  const before = recaps.get(`2026:${OWNER}`).payload;
+  const base = shareBody().stats;
+
+  for (const stats of [
+    { ...base, year: 2027 },
+    { ...base, period: { from: "2026-01-01", to: "2027-01-01" } },
+    { ...base, period: { from: "2026-12-31", to: "2026-01-01" } },
+    { ...base, period: { from: "2026-02-30", to: "2026-03-01" } },
+    { ...base, period: "2026" },
+    { ...base, profile: [] },
+    { ...base, counters: [] },
+    { ...base, friends: new Array(6).fill({ name: "x" }) },
+    { ...base, stars: -1 },
+  ]) {
+    const refused = await call(db, "/yearlyrecap/share", {
+      method: "POST",
+      body: shareBody({ stats }),
+    });
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+  }
+  assert.equal(recaps.get(`2026:${OWNER}`).payload, before);
+  assert.equal(recaps.size, 1);
+
+  // A real period of the year and an older client without a year label stay accepted; the
+  // server still owns the envelope.
+  const noYear = { ...base, period: { from: "2026-01-01", to: "2026-12-31" } };
+  delete noYear.year;
+  const accepted = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody({ stats: noYear }),
+  });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  const stored = JSON.parse(recaps.get(`2026:${OWNER}`).payload);
+  assert.equal(stored.year, 2026);
+  assert.deepEqual(stored.period, { from: "2026-01-01", to: "2026-12-31" });
+});
+
+test("the write refuses a profile with malformed fields", async () => {
+  const { db, users, recaps } = recapDb();
+  users.set(OWNER, AUTH_CODE);
+  const base = shareBody().stats;
+
+  for (const profile of [
+    { name: 42 },
+    { title: ["level-3"] },
+    { titleText: { text: "Cubiste" } },
+    { icon: false },
+    { photo: null },
+    { level: 0 },
+    { level: 1.5 },
+    { level: "7" },
+    { progress: -0.1 },
+    { progress: 1.5 },
+    { progress: "0.5" },
+    { progress: null },
+  ]) {
+    const refused = await call(db, "/yearlyrecap/share", {
+      method: "POST",
+      body: shareBody({ stats: { ...base, profile } }),
+    });
+    assert.equal(refused.status, 400, JSON.stringify(profile));
+  }
+  assert.equal(recaps.size, 0);
+
+  // The frozen identity of an archived year is a valid profile: text fields as strings, a
+  // positive integer level (or null) and a progress between 0 and 1.
+  const accepted = await call(db, "/yearlyrecap/share", {
+    method: "POST",
+    body: shareBody({
+      stats: {
+        ...base,
+        profile: {
+          name: "Steve",
+          icon: "assets/img/profile/default/steve.png",
+          photo: "",
+          title: "level-3",
+          titleText: "Cubiste",
+          level: 7,
+          progress: 0.4,
+        },
+      },
+    }),
+  });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  const stored = JSON.parse(recaps.get(`2026:${OWNER}`).payload);
+  assert.equal(stored.profile.level, 7);
+  assert.equal(stored.profile.titleText, "Cubiste");
 });
 
 test("a brand new account claims its code on its first share", async () => {
