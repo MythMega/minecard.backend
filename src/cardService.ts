@@ -73,6 +73,12 @@ interface ExistingUserRow {
   auth_code: string;
 }
 
+/** Frame background written on insert when the payload omits it (the shipped look). */
+const DEFAULT_FRAME_BACKGROUND_ID = "framebackg_default";
+
+/** Card effect written on insert when the payload omits it (empty means no effect). */
+const DEFAULT_CARD_EFFECT_ID = "";
+
 export type UpsertResult =
   | { status: 201; action: "created"; card: PublicCard }
   | { status: 200; action: "updated"; card: PublicCard }
@@ -239,7 +245,7 @@ const CARD_PLACEHOLDERS = CARD_COLUMNS.split(", ")
   .map(() => "?")
   .join(", ");
 
-const CARD_UPDATE_ASSIGNMENTS = [
+const CARD_UPDATE_COLUMNS = [
   "username",
   "background_card_id",
   "profile_picture_id",
@@ -253,8 +259,6 @@ const CARD_UPDATE_ASSIGNMENTS = [
   "profile_icon_shape",
   "card_rarity",
   "title_color_id",
-  "frame_background_id",
-  "card_effect_id",
   "open_booster",
   "different_cards",
   "date_first_card",
@@ -262,9 +266,24 @@ const CARD_UPDATE_ASSIGNMENTS = [
   "block_mined",
   "picks",
   "points",
-]
-  .map((column) => `${column} = excluded.${column}`)
-  .join(", ");
+];
+
+/**
+ * Builds the `column = excluded.column` list of the card upsert.
+ *
+ * The optional presentation columns (`frame_background_id`, `card_effect_id`) are added only
+ * when the payload carries them: a publication from an older client that omits them must not
+ * overwrite the values already stored in the database.
+ *
+ * @param {UpsertCardInput} input - Validated publication.
+ * @returns {string} Assignments of the `ON CONFLICT` clause.
+ */
+function buildCardUpdateAssignments(input: UpsertCardInput): string {
+  const columns = [...CARD_UPDATE_COLUMNS];
+  if (input.frame_background_id !== undefined) columns.push("frame_background_id");
+  if (input.card_effect_id !== undefined) columns.push("card_effect_id");
+  return columns.map((column) => `${column} = excluded.${column}`).join(", ");
+}
 
 /**
  * Crée l'utilisateur + la carte si l'UUID n'existe pas encore,
@@ -348,13 +367,15 @@ export async function upsertCard(
     }
   }
 
+  const updateAssignments = buildCardUpdateAssignments(input);
+
   try {
     await db
       .prepare(
         `INSERT INTO cards (${CARD_COLUMNS}, updated_at)
         VALUES (${CARD_PLACEHOLDERS}, datetime('now'))
         ON CONFLICT(uuid) DO UPDATE SET
-          ${CARD_UPDATE_ASSIGNMENTS},
+          ${updateAssignments},
           updated_at = datetime('now')`
       )
       .bind(
@@ -372,8 +393,8 @@ export async function upsertCard(
         input.profile_icon_shape,
         input.card_rarity,
         input.title_color_id,
-        input.frame_background_id ?? "framebackg_default",
-        input.card_effect_id ?? "",
+        input.frame_background_id ?? DEFAULT_FRAME_BACKGROUND_ID,
+        input.card_effect_id ?? DEFAULT_CARD_EFFECT_ID,
         input.open_booster,
         input.different_cards,
         input.date_first_card,

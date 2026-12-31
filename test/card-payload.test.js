@@ -15,6 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { validateUpsertCardPayload } from "../src/index.ts";
+import { upsertCard } from "../src/cardService.ts";
 
 /**
  * Builds a payload the worker accepts as is.
@@ -82,11 +83,11 @@ test("an unknown anchor or silhouette is still refused", () => {
   });
 });
 
-test("the frame background and the card effect are optional and default to the shipped behaviour", () => {
+test("the frame background and the card effect are optional and omitted when absent", () => {
   const result = validateUpsertCardPayload(cardBody());
   assert.equal(result.ok, true);
-  assert.equal(result.data.frame_background_id, "framebackg_default");
-  assert.equal(result.data.card_effect_id, "");
+  assert.equal("frame_background_id" in result.data, false);
+  assert.equal("card_effect_id" in result.data, false);
 });
 
 test("the frame background and the card effect accept their valid ids", () => {
@@ -121,4 +122,75 @@ test("a malformed frame background or card effect is refused", () => {
     ok: false,
     error: "Le champ 'card_effect_id' doit être une chaîne de caractères.",
   });
+});
+
+/**
+ * D1 stand-in for one update publication: records every statement and answers the reads
+ * `upsertCard` makes for an account that already has a card with the same pseudo.
+ *
+ * @returns {{db: object, statements: Array<{sql: string, values: unknown[]}>}} The fake.
+ */
+function updatePublicationDb() {
+  const statements = [];
+  const body = cardBody();
+  return {
+    statements,
+    db: {
+      prepare(sql) {
+        const record = { sql, values: [] };
+        statements.push(record);
+        return {
+          bind(...values) {
+            record.values = values;
+            return {
+              async first() {
+                if (/FROM users/.test(sql)) {
+                  return { uuid: body.uuid, auth_code: body.auth_code };
+                }
+                if (/SELECT username FROM cards/.test(sql)) {
+                  return { username: body.username };
+                }
+                if (/FROM cards[\s\S]*WHERE uuid = \?/.test(sql)) {
+                  return { uuid: body.uuid };
+                }
+                return null;
+              },
+              async run() {
+                return { success: true, meta: { changes: 1 } };
+              },
+            };
+          },
+        };
+      },
+    },
+  };
+}
+
+test("a publication without the new fields does not update them in the database", async () => {
+  const validation = validateUpsertCardPayload(cardBody());
+  assert.equal(validation.ok, true);
+  const { db, statements } = updatePublicationDb();
+
+  const result = await upsertCard(db, validation.data);
+
+  assert.equal(result.status, 200);
+  const cardWrite = statements.find(({ sql }) => /INSERT INTO cards/.test(sql));
+  assert.ok(cardWrite, "the card must still be published");
+  assert.doesNotMatch(cardWrite.sql, /frame_background_id = excluded\.frame_background_id/);
+  assert.doesNotMatch(cardWrite.sql, /card_effect_id = excluded\.card_effect_id/);
+});
+
+test("a publication with one new field updates only that column", async () => {
+  const validation = validateUpsertCardPayload(
+    cardBody({ frame_background_id: "framebackg_gold" })
+  );
+  assert.equal(validation.ok, true);
+  const { db, statements } = updatePublicationDb();
+
+  await upsertCard(db, validation.data);
+
+  const cardWrite = statements.find(({ sql }) => /INSERT INTO cards/.test(sql));
+  assert.ok(cardWrite);
+  assert.match(cardWrite.sql, /frame_background_id = excluded\.frame_background_id/);
+  assert.doesNotMatch(cardWrite.sql, /card_effect_id = excluded\.card_effect_id/);
 });

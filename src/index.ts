@@ -80,7 +80,6 @@ const PROFILE_ICON_ALIGNS = new Set([
 const PROFILE_ICON_SHAPES = new Set(["normal", "round", "hexagon", "heart"]);
 const FRAME_BACKGROUND_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 const CARD_EFFECT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const DEFAULT_FRAME_BACKGROUND_ID = "framebackg_default";
 const MAX_PRESENTATION_ID_LENGTH = 64;
 const MIN_CARD_RARITY = 1;
 const MAX_CARD_RARITY = 6;
@@ -191,11 +190,12 @@ export function validateUpsertCardPayload(
     };
   }
 
-  // The frame background and the card effect are optional presentation fields: an older client
-  // does not send them and gets the defaults (the shipped behaviour). Only their syntax is checked
-  // here: the client resolves the ids against its own catalogues.
+  // The frame background and the card effect are optional presentation fields added after the
+  // first public clients: an older client omits them and still publishes. When absent they stay
+  // `undefined` instead of a default, so `upsertCard` leaves the stored columns untouched. Only
+  // their syntax is checked here: the client resolves the ids against its own catalogues.
   const rawFrameBackground = b.frame_background_id;
-  let frameBackgroundId = DEFAULT_FRAME_BACKGROUND_ID;
+  let frameBackgroundId: string | undefined;
   if (rawFrameBackground !== undefined) {
     if (typeof rawFrameBackground !== "string") {
       return {
@@ -218,7 +218,7 @@ export function validateUpsertCardPayload(
   }
 
   const rawCardEffect = b.card_effect_id;
-  let cardEffectId = "";
+  let cardEffectId: string | undefined;
   if (rawCardEffect !== undefined) {
     if (typeof rawCardEffect !== "string") {
       return {
@@ -257,8 +257,8 @@ export function validateUpsertCardPayload(
       profile_icon_shape: (b.profile_icon_shape as string).trim(),
       card_rarity: cardRarity,
       title_color_id: (b.title_color_id as string).trim(),
-      frame_background_id: frameBackgroundId,
-      card_effect_id: cardEffectId,
+      ...(frameBackgroundId !== undefined ? { frame_background_id: frameBackgroundId } : {}),
+      ...(cardEffectId !== undefined ? { card_effect_id: cardEffectId } : {}),
       open_booster: b.open_booster as number,
       different_cards: b.different_cards as number,
       date_first_card: (b.date_first_card as string).trim(),
