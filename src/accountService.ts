@@ -224,12 +224,13 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
         `INSERT INTO cards (
            uuid, username, background_card_id, profile_picture_id, title_id, card_color_id,
            username_color_id, location_id, card_layout, profile_icon_size, profile_icon_align,
-           profile_icon_shape, card_rarity, title_color_id, open_booster, different_cards,
-           date_first_card, level, block_mined, picks, points, updated_at
+           profile_icon_shape, card_rarity, title_color_id, frame_background_id, card_effect_id,
+           open_booster, different_cards, date_first_card, level, block_mined, picks, points,
+           updated_at
          )
          VALUES (?, ?, 'default', 'default', 'default', 'default', 'default', 'default',
-                 'classic', 'normal', 'center', 'normal', 1, 'auto', 0, 0, date('now'), 1, 0, 0, 0,
-                 datetime('now'))
+                 'classic', 'normal', 'center', 'normal', 1, 'auto', 'framebackg_default', '',
+                 0, 0, date('now'), 1, 0, 0, 0, datetime('now'))
          ON CONFLICT(uuid) DO UPDATE SET
            username = excluded.username,
            background_card_id = excluded.background_card_id,
@@ -244,6 +245,8 @@ function buildDeletionStatements(db: D1Database, uuid: string): D1PreparedStatem
            profile_icon_shape = excluded.profile_icon_shape,
            card_rarity = excluded.card_rarity,
            title_color_id = excluded.title_color_id,
+           frame_background_id = excluded.frame_background_id,
+           card_effect_id = excluded.card_effect_id,
            open_booster = excluded.open_booster,
            different_cards = excluded.different_cards,
            level = excluded.level,

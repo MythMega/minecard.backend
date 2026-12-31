@@ -81,3 +81,44 @@ test("an unknown anchor or silhouette is still refused", () => {
     error: "La valeur du champ 'profile_icon_shape' est invalide.",
   });
 });
+
+test("the frame background and the card effect are optional and default to the shipped behaviour", () => {
+  const result = validateUpsertCardPayload(cardBody());
+  assert.equal(result.ok, true);
+  assert.equal(result.data.frame_background_id, "framebackg_default");
+  assert.equal(result.data.card_effect_id, "");
+});
+
+test("the frame background and the card effect accept their valid ids", () => {
+  for (const frame of ["framebackg_default", "framebackg_clearer", "framebackg_gold"]) {
+    const result = validateUpsertCardPayload(cardBody({ frame_background_id: frame }));
+    assert.equal(result.ok, true, `frame background ${frame} was refused`);
+    assert.equal(result.data.frame_background_id, frame);
+  }
+  for (const effect of ["", "CardEffect_BlinkingStars", "CardEffect_SakuraPetal"]) {
+    const result = validateUpsertCardPayload(cardBody({ card_effect_id: effect }));
+    assert.equal(result.ok, true, `card effect ${effect} was refused`);
+    assert.equal(result.data.card_effect_id, effect);
+  }
+});
+
+test("a malformed frame background or card effect is refused", () => {
+  for (const frame of ["", "Frame Background", "../default", "-bad", "a".repeat(65)]) {
+    const result = validateUpsertCardPayload(cardBody({ frame_background_id: frame }));
+    assert.equal(result.ok, false, `frame background ${JSON.stringify(frame)} was accepted`);
+    assert.equal(result.error, "La valeur du champ 'frame_background_id' est invalide.");
+  }
+  for (const effect of ["Card Effect", "../evil", "-bad", "a".repeat(65)]) {
+    const result = validateUpsertCardPayload(cardBody({ card_effect_id: effect }));
+    assert.equal(result.ok, false, `card effect ${JSON.stringify(effect)} was accepted`);
+    assert.equal(result.error, "La valeur du champ 'card_effect_id' est invalide.");
+  }
+  assert.deepEqual(validateUpsertCardPayload(cardBody({ frame_background_id: 12 })), {
+    ok: false,
+    error: "Le champ 'frame_background_id' doit être une chaîne de caractères.",
+  });
+  assert.deepEqual(validateUpsertCardPayload(cardBody({ card_effect_id: null })), {
+    ok: false,
+    error: "Le champ 'card_effect_id' doit être une chaîne de caractères.",
+  });
+});

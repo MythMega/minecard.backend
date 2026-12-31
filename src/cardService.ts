@@ -20,6 +20,10 @@ export interface UpsertCardInput {
   profile_icon_shape: string;
   card_rarity: number;
   title_color_id: string;
+  /** Id of the frame/info background colour of the profile card (`framebackg_default` when absent). */
+  frame_background_id?: string;
+  /** Id of the animated card effect (`""` when absent: no effect). */
+  card_effect_id?: string;
   open_booster: number;
   different_cards: number;
   date_first_card: string;
@@ -52,6 +56,8 @@ export interface PublicCard {
   profile_icon_shape: string;
   card_rarity: number;
   title_color_id: string;
+  frame_background_id: string;
+  card_effect_id: string;
   open_booster: number;
   different_cards: number;
   date_first_card: string;
@@ -218,6 +224,8 @@ const CARD_COLUMNS = [
   "profile_icon_shape",
   "card_rarity",
   "title_color_id",
+  "frame_background_id",
+  "card_effect_id",
   "open_booster",
   "different_cards",
   "date_first_card",
@@ -245,6 +253,8 @@ const CARD_UPDATE_ASSIGNMENTS = [
   "profile_icon_shape",
   "card_rarity",
   "title_color_id",
+  "frame_background_id",
+  "card_effect_id",
   "open_booster",
   "different_cards",
   "date_first_card",
@@ -362,6 +372,8 @@ export async function upsertCard(
         input.profile_icon_shape,
         input.card_rarity,
         input.title_color_id,
+        input.frame_background_id ?? "framebackg_default",
+        input.card_effect_id ?? "",
         input.open_booster,
         input.different_cards,
         input.date_first_card,
